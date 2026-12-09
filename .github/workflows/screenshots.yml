@@ -6,6 +6,9 @@ on:
     branches: [main]
     paths: ['.github/workflows/screenshots.yml']
 
+permissions:
+  contents: write
+
 jobs:
   shots:
     runs-on: windows-latest
@@ -47,3 +50,10 @@ jobs:
         with:
           name: screenshots
           path: shots/
+      - name: Push screenshots to the screenshots branch
+        if: always()
+        shell: bash
+        run: |
+          mkdir /tmp/s && cp shots/*.png /tmp/s/ || exit 0
+          git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan screenshots && git rm -rfq . && cp /tmp/s/*.png . && git add *.png && git commit -qm "Screenshots" && git push -f origin screenshots
