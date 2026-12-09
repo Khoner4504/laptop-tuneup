@@ -74,7 +74,7 @@ jobs:
           path: C:\ProgramData\LaptopTuneUp\
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     needs: [build, test-windows]
     runs-on: ubuntu-latest
     steps:
@@ -86,6 +86,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/LaptopTuneUp.exe dist/TuneUp.ps1 dist/Gui.ps1 \
-            --repo "${GITHUB_REPOSITORY}" --title "Laptop TuneUp ${GITHUB_REF_NAME}" \
+          TAG="v1.0.${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" dist/LaptopTuneUp.exe dist/TuneUp.ps1 dist/Gui.ps1 \
+            --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" --latest --title "Laptop TuneUp $TAG" \
             --notes "Download **LaptopTuneUp.exe**, double-click it, click **Yes**, then click **Start Tune-Up**. See the README for details."
