@@ -1,0 +1,90 @@
+name: Build and test on Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mingw-w64
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+      - name: Build
+        run: ./build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  test-windows:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Parse check with Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $bad = 0
+          foreach ($f in 'dist\TuneUp.ps1','dist\Gui.ps1') {
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$errs)
+            if ($errs) { $errs | ForEach-Object { Write-Host "$f : $($_.Extent.StartLineNumber): $($_.Message)" }; $bad++ }
+          }
+          if ($bad) { exit 1 }
+      - name: PSScriptAnalyzer (errors only)
+        shell: powershell
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+          $r = Invoke-ScriptAnalyzer -Path dist\TuneUp.ps1,dist\Gui.ps1 -Severity Error
+          $r | Format-Table -AutoSize | Out-String -Width 300 | Write-Host
+          if ($r) { exit 1 }
+      - name: Full run of the .exe (CI mode - short timeouts, no reboot)
+        shell: powershell
+        run: |
+          $p = Start-Process -FilePath dist\LaptopTuneUp.exe -ArgumentList '-AutoStart','-NoReboot','-CI' -PassThru
+          if (-not $p.WaitForExit(80 * 60 * 1000)) { Write-Host 'TIMEOUT'; $p.Kill(); exit 1 }
+          Write-Host "Exit code: $($p.ExitCode)"
+          $root = Join-Path $env:ProgramData 'LaptopTuneUp'
+          Write-Host '===== status ====='; Get-Content (Join-Path $root 'status.txt')
+          Write-Host '===== report ====='; Get-Content (Join-Path $root 'Laptop TuneUp Report.txt') -ErrorAction SilentlyContinue
+          Write-Host '===== log ====='; Get-Content (Join-Path $root 'log.txt')
+          $status = Get-Content (Join-Path $root 'status.txt') -Raw
+          if (-not $status.StartsWith('DONE')) { Write-Host 'Run did not finish'; exit 1 }
+          $problems = Select-String -Path (Join-Path $root 'log.txt') -Pattern "Problem during|ParserError|CommandNotFoundException|is not recognized|Cannot bind|MethodInvocationException|ParameterBindingException|PropertyNotFoundException|RuntimeException" | Select-Object -ExpandProperty Line
+          if ($problems) { Write-Host '===== PROBLEMS (review) ====='; $problems | ForEach-Object { Write-Host "::warning::$_" } }
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-test-log
+          path: C:\ProgramData\LaptopTuneUp\
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, test-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/LaptopTuneUp.exe dist/TuneUp.ps1 dist/Gui.ps1 \
+            --repo "${GITHUB_REPOSITORY}" --title "Laptop TuneUp ${GITHUB_REF_NAME}" \
+            --notes "Download **LaptopTuneUp.exe**, double-click it, click **Yes**, then click **Start Tune-Up**. See the README for details."
