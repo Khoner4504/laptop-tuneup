@@ -101,7 +101,13 @@ function Get-InstalledPrograms {
 
 # Keep the PC awake while we work.
 Add-Type -Namespace TU -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);' -ErrorAction SilentlyContinue
-function Set-KeepAwake([bool]$On) { if ($On) { [void][TU.Power]::SetThreadExecutionState(0x80000041) } else { [void][TU.Power]::SetThreadExecutionState(0x80000000) } }
+# Flags built as UInt32 explicitly: in PowerShell 5.1 a literal like 0x80000041 becomes a negative Int32 and the call fails.
+function Set-KeepAwake([bool]$On) {
+    try {
+        if ($On) { [void][TU.Power]::SetThreadExecutionState([Convert]::ToUInt32('80000041', 16)) }   # CONTINUOUS | SYSTEM_REQUIRED | AWAYMODE
+        else     { [void][TU.Power]::SetThreadExecutionState([Convert]::ToUInt32('80000000', 16)) }
+    } catch { Write-TU "Could not change sleep settings: $($_.Exception.Message)" 'DarkYellow' }
+}
 
 # CI / test mode: cap every long-running tool so the whole run finishes quickly on a test machine.
 $Global:TU_MaxTimeoutMin = 0
