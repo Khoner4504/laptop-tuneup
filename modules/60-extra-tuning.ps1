@@ -58,6 +58,7 @@ function Invoke-NetworkTune {
             if ($changed.Count -gt 0) {
                 Add-Action ("Network adapter(s) no longer powered off to save energy: " + ($changed -join ', '))
                 Add-Undo "Adapter power saving: Device Manager > network adapter > Properties > Power Management > tick 'Allow the computer to turn off this device to save power'."
+                Start-Sleep -Seconds 15   # some Wi-Fi drivers briefly reconnect after this change; let it settle before the DNS test
             }
         }
     } catch { }
@@ -189,7 +190,7 @@ function Invoke-ServiceTaskTune {
         } catch { }
     }
 
-    $oemRx = '(?i)SupportAssist|Dell Data Vault|Dell Digital Delivery|Dell TechHub|HP Analytics|HP Insights|HP Diagnostics|HP App Helper|HP System Info|HPAppHelperCap|HP Comm Recover|Touchpoint Analytics|Lenovo Vantage|ImController|LenovoVantageService|Lenovo Smart Standby|Acer Jumpstart|Acer Quick Access|ASUS Optimization|ArmouryCrate|ASUS Link|McAfee WebAdvisor|Booking|Dropbox Update|Adobe Acrobat Update|Adobe ARM|AdobeARMservice|Google Update|edgeupdate|gupdate|MozillaMaintenance|Steam Client Service'
+    $oemRx = '(?i)SupportAssist|Dell Data Vault|Dell Digital Delivery|Dell TechHub|HP Analytics|HP Insights|HP Diagnostics|HP App Helper|HP System Info|HPAppHelperCap|HP Comm Recover|Touchpoint Analytics|Lenovo Vantage|LenovoVantageService|Lenovo Smart Standby|Acer Jumpstart|ASUS Link|McAfee WebAdvisor|Booking|Dropbox Update|Adobe Acrobat Update|Adobe ARM|AdobeARMservice|Google Update|edgeupdate|gupdate|MozillaMaintenance|Steam Client Service'
     foreach ($s in $svcAll) {
         try {
             if ($s.StartMode -ne 'Auto') { continue }
@@ -289,7 +290,7 @@ function Invoke-ExtraTune {
             @{ N = 'Edge';   P = (Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\User Data') },
             @{ N = 'Brave';  P = (Join-Path $env:LOCALAPPDATA 'BraveSoftware\Brave-Browser\User Data') }
         )
-        $adRx = '(?i)search|coupon|shopping|deal|pdf convert|converter|weather|maps|tab|new tab|manual|recipe|package track|savings|price'
+        $adRx = '(?i)search|coupon|shopping|deal|pdf convert|converter|weather|new tab|manuals|recipe|package track|savings|price'
         foreach ($b in $browsers) {
             if (-not (Test-Path -LiteralPath $b.P)) { continue }
             $seen = @{}

@@ -49,7 +49,7 @@ function Invoke-TUDrvDell {
     Write-TU "Dell: scanning for driver updates..." 'Cyan'
     $s = Invoke-Exe $dcu '/scan -silent' 20
     Write-TU "Dell: installing driver updates (BIOS updates are not forced)..." 'Cyan'
-    $a = Invoke-Exe $dcu '/applyUpdates -silent -reboot=disable -autoSuspendBitLocker=enable' 60
+    $a = Invoke-Exe $dcu '/applyUpdates -silent -reboot=disable -updateType=driver,application,utility -autoSuspendBitLocker=enable' 60
     if ($a -eq 0)   { return 'Dell Command Update installed the available driver updates.' }
     if ($a -eq 1 -or $a -eq 5) { return 'Dell Command Update installed driver updates (they finish after the restart).' }
     if ($a -eq 500 -or $s -eq 500) { return 'Dell drivers were already up to date.' }
@@ -70,7 +70,7 @@ function Invoke-TUDrvLenovo {
         Add-Finding "Could not install Lenovo's driver updater automatically. Install 'Lenovo System Update' from support.lenovo.com and run it once."
         return $null
     }
-    $argStr = '/CM -search A -action INSTALL -includerebootpackages 1,3,4 -noicon -noreboot -nolicense'
+    $argStr = '/CM -search A -action INSTALL -packagetypes 1,2 -includerebootpackages 1,3 -noicon -noreboot -nolicense'
     $key = 'HKLM:\SOFTWARE\WOW6432Node\Lenovo\System Update\Preferences\UserSettings\General'
     Set-Reg $key 'AdminCommandLine' $argStr 'String'
     Set-Reg $key 'MetricsEnabled' 'NO' 'String'

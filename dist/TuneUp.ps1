@@ -2012,7 +2012,7 @@ function Invoke-TUDrvDell {
     Write-TU "Dell: scanning for driver updates..." 'Cyan'
     $s = Invoke-Exe $dcu '/scan -silent' 20
     Write-TU "Dell: installing driver updates (BIOS updates are not forced)..." 'Cyan'
-    $a = Invoke-Exe $dcu '/applyUpdates -silent -reboot=disable -autoSuspendBitLocker=enable' 60
+    $a = Invoke-Exe $dcu '/applyUpdates -silent -reboot=disable -updateType=driver,application,utility -autoSuspendBitLocker=enable' 60
     if ($a -eq 0)   { return 'Dell Command Update installed the available driver updates.' }
     if ($a -eq 1 -or $a -eq 5) { return 'Dell Command Update installed driver updates (they finish after the restart).' }
     if ($a -eq 500 -or $s -eq 500) { return 'Dell drivers were already up to date.' }
@@ -2033,7 +2033,7 @@ function Invoke-TUDrvLenovo {
         Add-Finding "Could not install Lenovo's driver updater automatically. Install 'Lenovo System Update' from support.lenovo.com and run it once."
         return $null
     }
-    $argStr = '/CM -search A -action INSTALL -includerebootpackages 1,3,4 -noicon -noreboot -nolicense'
+    $argStr = '/CM -search A -action INSTALL -packagetypes 1,2 -includerebootpackages 1,3 -noicon -noreboot -nolicense'
     $key = 'HKLM:\SOFTWARE\WOW6432Node\Lenovo\System Update\Preferences\UserSettings\General'
     Set-Reg $key 'AdminCommandLine' $argStr 'String'
     Set-Reg $key 'MetricsEnabled' 'NO' 'String'
@@ -2226,6 +2226,7 @@ function Invoke-NetworkTune {
             if ($changed.Count -gt 0) {
                 Add-Action ("Network adapter(s) no longer powered off to save energy: " + ($changed -join ', '))
                 Add-Undo "Adapter power saving: Device Manager > network adapter > Properties > Power Management > tick 'Allow the computer to turn off this device to save power'."
+                Start-Sleep -Seconds 15   # some Wi-Fi drivers briefly reconnect after this change; let it settle before the DNS test
             }
         }
     } catch { }
@@ -2357,7 +2358,7 @@ function Invoke-ServiceTaskTune {
         } catch { }
     }
 
-    $oemRx = '(?i)SupportAssist|Dell Data Vault|Dell Digital Delivery|Dell TechHub|HP Analytics|HP Insights|HP Diagnostics|HP App Helper|HP System Info|HPAppHelperCap|HP Comm Recover|Touchpoint Analytics|Lenovo Vantage|ImController|LenovoVantageService|Lenovo Smart Standby|Acer Jumpstart|Acer Quick Access|ASUS Optimization|ArmouryCrate|ASUS Link|McAfee WebAdvisor|Booking|Dropbox Update|Adobe Acrobat Update|Adobe ARM|AdobeARMservice|Google Update|edgeupdate|gupdate|MozillaMaintenance|Steam Client Service'
+    $oemRx = '(?i)SupportAssist|Dell Data Vault|Dell Digital Delivery|Dell TechHub|HP Analytics|HP Insights|HP Diagnostics|HP App Helper|HP System Info|HPAppHelperCap|HP Comm Recover|Touchpoint Analytics|Lenovo Vantage|LenovoVantageService|Lenovo Smart Standby|Acer Jumpstart|ASUS Link|McAfee WebAdvisor|Booking|Dropbox Update|Adobe Acrobat Update|Adobe ARM|AdobeARMservice|Google Update|edgeupdate|gupdate|MozillaMaintenance|Steam Client Service'
     foreach ($s in $svcAll) {
         try {
             if ($s.StartMode -ne 'Auto') { continue }
@@ -2457,7 +2458,7 @@ function Invoke-ExtraTune {
             @{ N = 'Edge';   P = (Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\User Data') },
             @{ N = 'Brave';  P = (Join-Path $env:LOCALAPPDATA 'BraveSoftware\Brave-Browser\User Data') }
         )
-        $adRx = '(?i)search|coupon|shopping|deal|pdf convert|converter|weather|maps|tab|new tab|manual|recipe|package track|savings|price'
+        $adRx = '(?i)search|coupon|shopping|deal|pdf convert|converter|weather|new tab|manuals|recipe|package track|savings|price'
         foreach ($b in $browsers) {
             if (-not (Test-Path -LiteralPath $b.P)) { continue }
             $seen = @{}
