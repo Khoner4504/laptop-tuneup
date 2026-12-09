@@ -32,6 +32,7 @@ function Invoke-PreUpdateClean {
 # 2. Remove preinstalled junk / promo apps (all users + provisioned)
 # ---------------------------------------------------------------------------
 function Invoke-Debloat {
+    if (Test-TUSkip 'JunkApps') { Add-Action 'Kept all preinstalled apps (you chose to keep them).'; return }
     # Never touch these (checked first, wins over the remove list)
     $keep = 'Microsoft\.WindowsStore|StorePurchaseApp|Xbox|GamingApp|GamingServices|GameInput|DesktopAppInstaller|' +
             '4297127D64EC6|Minecraft|Calculator|Photos|Paint|Notepad|Terminal|Snip|Camera|SecHealthUI|VCLibs|UI\.Xaml|' +
@@ -107,6 +108,7 @@ function Test-TUStartupEssential([string]$Text) {
 }
 
 function Invoke-StartupCleanup {
+    if (Test-TUSkip 'StartupApps') { Add-Action 'Left startup programs as they were (you chose to keep them).'; return }
     $disabledBytes = [byte[]](3,0,0,0,0,0,0,0,0,0,0,0)
     $disabled  = New-Object System.Collections.Generic.List[string]
     $remaining = 0
@@ -283,9 +285,13 @@ function Invoke-DeepClean {
         if (-not (Test-Path -LiteralPath $local)) { continue }
         Write-TU "Cleaning temporary files for $prof" 'DarkGray'
 
-        foreach ($p in 'Temp', 'CrashDumps', 'D3DSCache', 'NVIDIA\DXCache', 'NVIDIA\GLCache', 'AMD\DxCache') {
+        $userDirs = @()
+        if (-not (Test-TUSkip 'TempFiles'))  { $userDirs += 'Temp', 'D3DSCache', 'NVIDIA\DXCache', 'NVIDIA\GLCache', 'AMD\DxCache' }
+        if (-not (Test-TUSkip 'CrashDumps')) { $userDirs += 'CrashDumps' }
+        foreach ($p in $userDirs) {
             try { $total += Clear-Folder (Join-Path $local $p) } catch {}
         }
+        if (-not (Test-TUSkip 'BrowserCache')) {
 
         # Chromium browsers: every profile folder (Default, Profile 1, ...), caches only
         foreach ($c in $chromium) {
@@ -309,6 +315,7 @@ function Invoke-DeepClean {
             }
         }
 
+        }
         # Thumbnail cache (in-use files are skipped)
         $exp = Join-Path $local 'Microsoft\Windows\Explorer'
         foreach ($tc in @(Get-ChildItem -LiteralPath $exp -Filter 'thumbcache_*.db' -File -Force -ErrorAction SilentlyContinue)) {
@@ -318,10 +325,13 @@ function Invoke-DeepClean {
 
     # System-wide temp, dumps and error reports
     $win = $env:SystemRoot
-    foreach ($p in "$win\Temp", "$win\Minidump", "$env:ProgramData\Microsoft\Windows\WER\ReportArchive", "$env:ProgramData\Microsoft\Windows\WER\ReportQueue") {
+    $sysDirs = @()
+    if (-not (Test-TUSkip 'TempFiles'))  { $sysDirs += "$win\Temp" }
+    if (-not (Test-TUSkip 'CrashDumps')) { $sysDirs += "$win\Minidump", "$env:ProgramData\Microsoft\Windows\WER\ReportArchive", "$env:ProgramData\Microsoft\Windows\WER\ReportQueue" }
+    foreach ($p in $sysDirs) {
         try { $total += Clear-Folder $p } catch {}
     }
-    if (Test-Path -LiteralPath "$win\MEMORY.DMP") {
+    if ((-not (Test-TUSkip 'CrashDumps')) -and (Test-Path -LiteralPath "$win\MEMORY.DMP")) {
         try { $len = (Get-Item -LiteralPath "$win\MEMORY.DMP" -Force).Length; Remove-Item -LiteralPath "$win\MEMORY.DMP" -Force -ErrorAction Stop; $total += $len } catch {}
     }
     $cutoff = (Get-Date).AddDays(-7)
@@ -331,10 +341,11 @@ function Invoke-DeepClean {
     Add-Action ("Deleted temporary files, browser caches (not passwords, history or cookies), crash dumps and old logs ({0:N2} GB)." -f ($total / 1GB))
 
     # Recycle Bin
-    try {
+    if (Test-TUSkip 'RecycleBin') { Add-Action 'Left the Recycle Bin alone (you chose to keep it).' }
+    else { try {
         [void](Invoke-WithTimeout { Clear-RecycleBin -Force -ErrorAction SilentlyContinue } 10)
         Add-Action 'Emptied the Recycle Bin.'
-    } catch {}
+    } catch {} }
 
     # Windows Disk Cleanup with the junk-file categories only
     $vc = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches'
@@ -342,13 +353,18 @@ function Invoke-DeepClean {
     # is the only way back from a feature update), reset/install media, pending-upgrade setup files, and driver packages.
     $skipCats = @('DownloadsFolder', 'User file versions', 'Previous Installations', 'Windows ESD installation files',
                   'Temporary Setup Files', 'Device Driver Packages')
+    if (Test-TUSkip 'RecycleBin') { $skipCats += 'Recycle Bin' }
+    if (Test-TUSkip 'TempFiles')  { $skipCats += 'Temporary Files' }
+    if (Test-TUSkip 'CrashDumps') { $skipCats += 'System error memory dump files', 'System error minidump files', 'Windows Error Reporting Files' }
+    if (Test-TUSkip 'DiskCleanup') { $skipCats = @(Get-ChildItem -LiteralPath $vc -ErrorAction SilentlyContinue | ForEach-Object { $_.PSChildName }) }
     $keys = @(Get-ChildItem -LiteralPath $vc -ErrorAction SilentlyContinue | Where-Object { $skipCats -notcontains $_.PSChildName })
     foreach ($sc in $skipCats) { try { Remove-ItemProperty -LiteralPath "$vc\$sc" -Name 'StateFlags0777' -ErrorAction SilentlyContinue } catch {} }
     foreach ($k in $keys) {
         try { New-ItemProperty -LiteralPath $k.PSPath -Name 'StateFlags0777' -Value 2 -PropertyType DWord -Force -ErrorAction Stop | Out-Null } catch {}
     }
     Write-TU 'Running Windows Disk Cleanup (can take a while)...' 'Gray'
-    $rc = Invoke-Exe "$win\System32\cleanmgr.exe" '/sagerun:777' 60
+    $rc = -1
+    if ($keys.Count -gt 0) { $rc = Invoke-Exe "$win\System32\cleanmgr.exe" '/sagerun:777' 60 }
     foreach ($k in $keys) {
         try { Remove-ItemProperty -LiteralPath $k.PSPath -Name 'StateFlags0777' -ErrorAction SilentlyContinue } catch {}
     }

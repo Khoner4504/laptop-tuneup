@@ -1,7 +1,7 @@
 # ============================================================================
 #  Laptop TuneUp - core helpers (loaded first; modules are appended after this)
 # ============================================================================
-param([switch]$NoReboot, [switch]$CI)
+param([switch]$NoReboot, [switch]$CI, [string]$Skip = '')
 $ErrorActionPreference = 'Continue'
 $ProgressPreference    = 'SilentlyContinue'
 
@@ -112,6 +112,12 @@ $Global:TU_Status = Join-Path $TU_Root 'status.txt'
 function Set-TUStatus([string]$Text) {
     for ($i = 0; $i -lt 5; $i++) { try { [IO.File]::WriteAllText($TU_Status, $Text); return } catch { Start-Sleep -Milliseconds 200 } }
 }
+
+# Things the user unticked on the review screen (comma list of keys:
+# TempFiles, BrowserCache, RecycleBin, CrashDumps, DiskCleanup, JunkApps, Adware, StartupApps)
+$Global:TU_Skip = @($Skip -split '[,; ]+' | Where-Object { $_ })
+function Test-TUSkip([string]$Key) { return ($Global:TU_Skip -contains $Key) }
+if ($TU_Skip.Count -gt 0) { Write-TU ("User chose to keep: " + ($TU_Skip -join ', ')) 'Cyan' }
 # ============================================================================
 #  10-diagnostics: hardware/health check, restore point, final report
 # ============================================================================
@@ -529,8 +535,8 @@ function Write-FinalReport {
     _add '  warnings to sell you something, and Windows already does these jobs itself.'
     _add '- Only one antivirus is needed: the built-in Microsoft Defender.'
     _add '- Close browser tabs you are not using - each tab uses memory.'
-    _add '- Minecraft Java: the free "Sodium" mod (from modrinth.com, installed with the free "Fabric" loader) often doubles'
-    _add '  the frame rate on older laptops. Also keep the render distance at 8-12 chunks.'
+    _add '- In games, lowering resolution/render distance and turning off shadows gives the biggest FPS boost on older laptops.'
+    _add '  Play plugged in - many laptops slow the processor and graphics down a lot on battery.'
     _add ''
 
     if ($TU_Errors.Count -gt 0) {
@@ -810,6 +816,7 @@ function Invoke-TUSilentUninstall($Prog) {
 }
 
 function Invoke-TUAdwareRemoval {
+    if (Test-TUSkip 'Adware') { Add-Action 'Did not uninstall any programs (you chose to keep them).'; return }
     # Known adware / PUPs / scam "optimizers" and "driver updaters" (DisplayName regex).
     $pup = @(
         'Wave ?Browser', 'Wavesor', 'OneLaunch', '^Shift\b', 'Shift Browser', 'Web ?Companion', 'PC App Store',
@@ -1113,6 +1120,7 @@ function Invoke-PreUpdateClean {
 # 2. Remove preinstalled junk / promo apps (all users + provisioned)
 # ---------------------------------------------------------------------------
 function Invoke-Debloat {
+    if (Test-TUSkip 'JunkApps') { Add-Action 'Kept all preinstalled apps (you chose to keep them).'; return }
     # Never touch these (checked first, wins over the remove list)
     $keep = 'Microsoft\.WindowsStore|StorePurchaseApp|Xbox|GamingApp|GamingServices|GameInput|DesktopAppInstaller|' +
             '4297127D64EC6|Minecraft|Calculator|Photos|Paint|Notepad|Terminal|Snip|Camera|SecHealthUI|VCLibs|UI\.Xaml|' +
@@ -1188,6 +1196,7 @@ function Test-TUStartupEssential([string]$Text) {
 }
 
 function Invoke-StartupCleanup {
+    if (Test-TUSkip 'StartupApps') { Add-Action 'Left startup programs as they were (you chose to keep them).'; return }
     $disabledBytes = [byte[]](3,0,0,0,0,0,0,0,0,0,0,0)
     $disabled  = New-Object System.Collections.Generic.List[string]
     $remaining = 0
@@ -1364,9 +1373,13 @@ function Invoke-DeepClean {
         if (-not (Test-Path -LiteralPath $local)) { continue }
         Write-TU "Cleaning temporary files for $prof" 'DarkGray'
 
-        foreach ($p in 'Temp', 'CrashDumps', 'D3DSCache', 'NVIDIA\DXCache', 'NVIDIA\GLCache', 'AMD\DxCache') {
+        $userDirs = @()
+        if (-not (Test-TUSkip 'TempFiles'))  { $userDirs += 'Temp', 'D3DSCache', 'NVIDIA\DXCache', 'NVIDIA\GLCache', 'AMD\DxCache' }
+        if (-not (Test-TUSkip 'CrashDumps')) { $userDirs += 'CrashDumps' }
+        foreach ($p in $userDirs) {
             try { $total += Clear-Folder (Join-Path $local $p) } catch {}
         }
+        if (-not (Test-TUSkip 'BrowserCache')) {
 
         # Chromium browsers: every profile folder (Default, Profile 1, ...), caches only
         foreach ($c in $chromium) {
@@ -1390,6 +1403,7 @@ function Invoke-DeepClean {
             }
         }
 
+        }
         # Thumbnail cache (in-use files are skipped)
         $exp = Join-Path $local 'Microsoft\Windows\Explorer'
         foreach ($tc in @(Get-ChildItem -LiteralPath $exp -Filter 'thumbcache_*.db' -File -Force -ErrorAction SilentlyContinue)) {
@@ -1399,10 +1413,13 @@ function Invoke-DeepClean {
 
     # System-wide temp, dumps and error reports
     $win = $env:SystemRoot
-    foreach ($p in "$win\Temp", "$win\Minidump", "$env:ProgramData\Microsoft\Windows\WER\ReportArchive", "$env:ProgramData\Microsoft\Windows\WER\ReportQueue") {
+    $sysDirs = @()
+    if (-not (Test-TUSkip 'TempFiles'))  { $sysDirs += "$win\Temp" }
+    if (-not (Test-TUSkip 'CrashDumps')) { $sysDirs += "$win\Minidump", "$env:ProgramData\Microsoft\Windows\WER\ReportArchive", "$env:ProgramData\Microsoft\Windows\WER\ReportQueue" }
+    foreach ($p in $sysDirs) {
         try { $total += Clear-Folder $p } catch {}
     }
-    if (Test-Path -LiteralPath "$win\MEMORY.DMP") {
+    if ((-not (Test-TUSkip 'CrashDumps')) -and (Test-Path -LiteralPath "$win\MEMORY.DMP")) {
         try { $len = (Get-Item -LiteralPath "$win\MEMORY.DMP" -Force).Length; Remove-Item -LiteralPath "$win\MEMORY.DMP" -Force -ErrorAction Stop; $total += $len } catch {}
     }
     $cutoff = (Get-Date).AddDays(-7)
@@ -1412,10 +1429,11 @@ function Invoke-DeepClean {
     Add-Action ("Deleted temporary files, browser caches (not passwords, history or cookies), crash dumps and old logs ({0:N2} GB)." -f ($total / 1GB))
 
     # Recycle Bin
-    try {
+    if (Test-TUSkip 'RecycleBin') { Add-Action 'Left the Recycle Bin alone (you chose to keep it).' }
+    else { try {
         [void](Invoke-WithTimeout { Clear-RecycleBin -Force -ErrorAction SilentlyContinue } 10)
         Add-Action 'Emptied the Recycle Bin.'
-    } catch {}
+    } catch {} }
 
     # Windows Disk Cleanup with the junk-file categories only
     $vc = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches'
@@ -1423,13 +1441,18 @@ function Invoke-DeepClean {
     # is the only way back from a feature update), reset/install media, pending-upgrade setup files, and driver packages.
     $skipCats = @('DownloadsFolder', 'User file versions', 'Previous Installations', 'Windows ESD installation files',
                   'Temporary Setup Files', 'Device Driver Packages')
+    if (Test-TUSkip 'RecycleBin') { $skipCats += 'Recycle Bin' }
+    if (Test-TUSkip 'TempFiles')  { $skipCats += 'Temporary Files' }
+    if (Test-TUSkip 'CrashDumps') { $skipCats += 'System error memory dump files', 'System error minidump files', 'Windows Error Reporting Files' }
+    if (Test-TUSkip 'DiskCleanup') { $skipCats = @(Get-ChildItem -LiteralPath $vc -ErrorAction SilentlyContinue | ForEach-Object { $_.PSChildName }) }
     $keys = @(Get-ChildItem -LiteralPath $vc -ErrorAction SilentlyContinue | Where-Object { $skipCats -notcontains $_.PSChildName })
     foreach ($sc in $skipCats) { try { Remove-ItemProperty -LiteralPath "$vc\$sc" -Name 'StateFlags0777' -ErrorAction SilentlyContinue } catch {} }
     foreach ($k in $keys) {
         try { New-ItemProperty -LiteralPath $k.PSPath -Name 'StateFlags0777' -Value 2 -PropertyType DWord -Force -ErrorAction Stop | Out-Null } catch {}
     }
     Write-TU 'Running Windows Disk Cleanup (can take a while)...' 'Gray'
-    $rc = Invoke-Exe "$win\System32\cleanmgr.exe" '/sagerun:777' 60
+    $rc = -1
+    if ($keys.Count -gt 0) { $rc = Invoke-Exe "$win\System32\cleanmgr.exe" '/sagerun:777' 60 }
     foreach ($k in $keys) {
         try { Remove-ItemProperty -LiteralPath $k.PSPath -Name 'StateFlags0777' -ErrorAction SilentlyContinue } catch {}
     }
@@ -1939,6 +1962,784 @@ function Invoke-DriveOptimize {
     }
 }
 # ============================================================================
+#  Module 55 - Driver updates (vendor tools + optional Windows Update drivers for graphics/network/audio)
+# ============================================================================
+
+function Get-TUDrvWinget {
+    $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $p = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe'
+    if (Test-Path -LiteralPath $p) { return $p }
+    $pkg = Get-ChildItem -Path (Join-Path $env:ProgramFiles 'WindowsApps') -Filter 'Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe' -Directory -ErrorAction SilentlyContinue |
+           Sort-Object Name -Descending | Select-Object -First 1
+    if ($pkg -and (Test-Path (Join-Path $pkg.FullName 'winget.exe'))) { return (Join-Path $pkg.FullName 'winget.exe') }
+    return $null
+}
+
+# Find a file under a list of candidate folders (exact path first, then shallow recursive search).
+function Find-TUDrvExe([string[]]$Roots, [string]$Name) {
+    foreach ($r in $Roots) {
+        if (-not $r -or -not (Test-Path -LiteralPath $r)) { continue }
+        $direct = Join-Path $r $Name
+        if (Test-Path -LiteralPath $direct) { return $direct }
+        $f = Get-ChildItem -LiteralPath $r -Filter $Name -Recurse -Depth 4 -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($f) { return $f.FullName }
+    }
+    return $null
+}
+
+# Install a winget package silently (returns $true if the call looked successful).
+function Install-TUDrvWinget([string]$Id) {
+    $w = Get-TUDrvWinget
+    if (-not $w) { Write-TU "winget not found - cannot install $Id." 'DarkGray'; return $false }
+    [void](Invoke-Exe $w 'source update --disable-interactivity' 10)
+    $c = Invoke-Exe $w ("install --id {0} -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity" -f $Id) 20
+    return ($c -eq 0 -or $c -eq -1978335189)   # -1978335189 = already installed / no applicable upgrade
+}
+
+function Invoke-TUDrvDell {
+    $roots = @((Join-Path $env:ProgramFiles 'Dell\CommandUpdate'), (Join-Path ${env:ProgramFiles(x86)} 'Dell\CommandUpdate'))
+    $dcu = Find-TUDrvExe $roots 'dcu-cli.exe'
+    if (-not $dcu) {
+        Write-TU "Installing Dell Command | Update (Dell's own driver updater)..." 'Cyan'
+        [void](Install-TUDrvWinget 'Dell.CommandUpdate')
+        $dcu = Find-TUDrvExe $roots 'dcu-cli.exe'
+    }
+    if (-not $dcu) {
+        Add-Finding "Could not install Dell's driver updater automatically. Install 'Dell SupportAssist' or 'Dell Command Update' from dell.com/support and run it once."
+        return $null
+    }
+    Write-TU "Dell: scanning for driver updates..." 'Cyan'
+    $s = Invoke-Exe $dcu '/scan -silent' 20
+    Write-TU "Dell: installing driver updates (BIOS updates are not forced)..." 'Cyan'
+    $a = Invoke-Exe $dcu '/applyUpdates -silent -reboot=disable -autoSuspendBitLocker=enable' 60
+    if ($a -eq 0)   { return 'Dell Command Update installed the available driver updates.' }
+    if ($a -eq 1 -or $a -eq 5) { return 'Dell Command Update installed driver updates (they finish after the restart).' }
+    if ($a -eq 500 -or $s -eq 500) { return 'Dell drivers were already up to date.' }
+    if ($a -eq -1) { Add-Finding "Dell's driver updater did not finish in time. Open 'Dell Command | Update' from the Start menu and click 'Check' then 'Install'." }
+    else { Add-Finding ("Dell's driver updater reported a problem (code {0}). Open 'Dell Command | Update' from the Start menu and click 'Check' then 'Install'." -f $a) }
+    return $null
+}
+
+function Invoke-TUDrvLenovo {
+    $roots = @((Join-Path ${env:ProgramFiles(x86)} 'Lenovo\System Update'), (Join-Path $env:ProgramFiles 'Lenovo\System Update'))
+    $tv = Find-TUDrvExe $roots 'tvsu.exe'
+    if (-not $tv) {
+        Write-TU "Installing Lenovo System Update..." 'Cyan'
+        [void](Install-TUDrvWinget 'Lenovo.SystemUpdate')
+        $tv = Find-TUDrvExe $roots 'tvsu.exe'
+    }
+    if (-not $tv) {
+        Add-Finding "Could not install Lenovo's driver updater automatically. Install 'Lenovo System Update' from support.lenovo.com and run it once."
+        return $null
+    }
+    $argStr = '/CM -search A -action INSTALL -includerebootpackages 1,3,4 -noicon -noreboot -nolicense'
+    $key = 'HKLM:\SOFTWARE\WOW6432Node\Lenovo\System Update\Preferences\UserSettings\General'
+    Set-Reg $key 'AdminCommandLine' $argStr 'String'
+    Set-Reg $key 'MetricsEnabled' 'NO' 'String'
+    Write-TU "Lenovo: searching for and installing driver updates..." 'Cyan'
+    $c = Invoke-Exe $tv $argStr 60
+    if ($c -eq -1) { Add-Finding "Lenovo's driver updater did not finish in time. Open 'Lenovo System Update' from the Start menu and click Next to install updates."; return $null }
+    return 'Lenovo System Update ran and installed available driver updates.'
+}
+
+function Invoke-TUDrvHP {
+    $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, 'C:\SWSetup')
+    $hp = Find-TUDrvExe $roots 'HPImageAssistant.exe'
+    if (-not $hp) {
+        Write-TU "Installing HP Image Assistant..." 'Cyan'
+        [void](Install-TUDrvWinget 'HP.ImageAssistant')
+        $hp = Find-TUDrvExe $roots 'HPImageAssistant.exe'
+        if (-not $hp) {
+            $wg = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+            $hp = Find-TUDrvExe @($wg) 'HPImageAssistant.exe'
+        }
+    }
+    if (-not $hp) {
+        Add-Finding "Could not install HP's driver updater automatically. Install 'HP Support Assistant' from hp.com/support and click 'Updates'."
+        return $null
+    }
+    $rep = Join-Path $TU_Root 'HPIA\Report'
+    $sp  = Join-Path $TU_Root 'HPIA\Softpaqs'
+    New-Item -ItemType Directory -Path $rep, $sp -Force -ErrorAction SilentlyContinue | Out-Null
+    Write-TU "HP: analyzing and installing driver updates (BIOS is skipped)..." 'Cyan'
+    $argStr = ('/Operation:Analyze /Action:Install /Selection:All /Category:Drivers /Silent /Noninteractive /ReportFolder:"{0}" /SoftpaqDownloadFolder:"{1}"' -f $rep, $sp)
+    $c = Invoke-Exe $hp $argStr 60
+    if ($c -eq 0 -or $c -eq 3010) { return 'HP Image Assistant installed the available driver updates.' }
+    if ($c -eq 256) { return 'HP drivers were already up to date.' }
+    if ($c -eq -1) { Add-Finding "HP's driver updater did not finish in time. Open 'HP Support Assistant' and click 'Updates'." }
+    else { Add-Finding ("HP's driver updater reported a problem (code {0}). Open 'HP Support Assistant' and click 'Updates'." -f $c) }
+    return $null
+}
+
+# Optional Windows Update drivers for graphics, network and audio (BrowseOnly drivers the normal update skips).
+function Invoke-TUDrvOptional {
+    $job = {
+        $installed = New-Object System.Collections.ArrayList
+        $failed    = New-Object System.Collections.ArrayList
+        $reboot = $false; $err = $null
+        try {
+            $session = New-Object -ComObject Microsoft.Update.Session
+            try { $session.ClientApplicationID = 'Laptop TuneUp Drivers' } catch {}
+            $res = $session.CreateUpdateSearcher().Search("IsInstalled=0 and Type='Driver'")
+            $toGet = New-Object -ComObject Microsoft.Update.UpdateColl
+            foreach ($u in $res.Updates) {
+                $cls = ''
+                try { $cls = [string]$u.DriverClass } catch {}
+                if ($cls -notmatch 'Display|Net|Media|MEDIA|AudioEndpoint') { continue }
+                $needsUser = $false
+                try { $needsUser = [bool]$u.InstallationBehavior.CanRequestUserInput } catch {}
+                if ($needsUser) { continue }
+                try { if (-not $u.EulaAccepted) { $u.AcceptEula() } } catch {}
+                [void]$toGet.Add($u)
+            }
+            if ($toGet.Count -gt 0) {
+                try {
+                    $dl = $session.CreateUpdateDownloader(); $dl.Updates = $toGet
+                    [void]$dl.Download()
+                } catch { $err = 'download: ' + $_.Exception.Message }
+                $toInst = New-Object -ComObject Microsoft.Update.UpdateColl
+                foreach ($u in $toGet) { if ($u.IsDownloaded) { [void]$toInst.Add($u) } else { [void]$failed.Add($u.Title) } }
+                if ($toInst.Count -gt 0) {
+                    $inst = $session.CreateUpdateInstaller(); $inst.Updates = $toInst
+                    try { $inst.ForceQuiet = $true } catch {}
+                    try { $inst.AllowSourcePrompts = $false } catch {}
+                    $r = $inst.Install()
+                    if ($r.RebootRequired) { $reboot = $true }
+                    for ($i = 0; $i -lt $toInst.Count; $i++) {
+                        $code = 0
+                        try { $code = $r.GetUpdateResult($i).ResultCode } catch {}
+                        if ($code -eq 2 -or $code -eq 3) { [void]$installed.Add($toInst.Item($i).Title) } else { [void]$failed.Add($toInst.Item($i).Title) }
+                    }
+                }
+            }
+        } catch { $err = 'search: ' + $_.Exception.Message }
+        [pscustomobject]@{ Installed = [string[]]$installed.ToArray(); Failed = [string[]]$failed.ToArray(); Reboot = $reboot; Error = $err }
+    }
+    $r = Invoke-WithTimeout -Script $job -TimeoutMin 60
+    if ($r -is [array]) { $r = $r | Where-Object { $_ -and $_.PSObject.Properties['Installed'] } | Select-Object -Last 1 }
+    return $r
+}
+
+function Invoke-DriverUpdates {
+    $maker = ''; $model = ''
+    try {
+        $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+        $maker = [string]$cs.Manufacturer; $model = [string]$cs.Model
+    } catch {}
+    Write-TU "Updating drivers (graphics, Wi-Fi, sound, chipset). Computer: $maker $model" 'Cyan'
+
+    $vendorMsg = $null
+    try {
+        if ($maker -match 'Dell')                    { $vendorMsg = Invoke-TUDrvDell }
+        elseif ($maker -match 'LENOVO')              { $vendorMsg = Invoke-TUDrvLenovo }
+        elseif ($maker -match 'HP|Hewlett')          { $vendorMsg = Invoke-TUDrvHP }
+        else { Write-TU "No silent vendor driver tool for '$maker'; using Windows Update drivers only." 'DarkGray' }
+    } catch { Write-TU "Vendor driver step failed: $($_.Exception.Message)" 'Yellow' }
+    if ($vendorMsg) { Add-Action ("Drivers: {0} (BIOS/firmware flashing was deliberately skipped for safety)." -f $vendorMsg.TrimEnd('.')) }
+
+    try {
+        Write-TU "Checking Windows Update for newer graphics, network and sound drivers..." 'Cyan'
+        $r = Invoke-TUDrvOptional
+        if (-not $r) {
+            Add-Finding "Checking for optional graphics/network/sound drivers took too long. Later, open Settings > Windows Update > Advanced options > Optional updates and install any driver updates listed."
+        } else {
+            $inst = @($r.Installed | Where-Object { $_ })
+            $fail = @($r.Failed | Where-Object { $_ })
+            $TU_Info.DriversInstalled = $inst.Count
+            if ($inst.Count -gt 0) {
+                $list = ($inst | Select-Object -First 10) -join '; '
+                $more = ''
+                if ($inst.Count -gt 10) { $more = " (and $($inst.Count - 10) more)" }
+                Add-Action ("Drivers: installed {0} newer graphics/network/sound driver(s) from Windows Update: {1}{2}" -f $inst.Count, $list, $more)
+            } elseif (-not $r.Error -and -not $vendorMsg) {
+                Add-Action "Drivers: no newer graphics, network or sound drivers were available from Windows Update."
+            }
+            if ($fail.Count -gt 0) {
+                Add-Finding ("{0} driver update(s) failed to install: {1}. Try Settings > Windows Update > Advanced options > Optional updates after the restart." -f $fail.Count, (($fail | Select-Object -First 4) -join '; '))
+            }
+            if ($r.Error) {
+                Add-Finding ("Checking for optional drivers had a problem ({0}). Open Settings > Windows Update > Advanced options > Optional updates later." -f $r.Error)
+            }
+        }
+    } catch { Write-TU "Optional driver step failed: $($_.Exception.Message)" 'Yellow' }
+
+    Add-Undo "Drivers: Device Manager > right-click the device > Properties > Driver > Roll Back Driver; or use the System Restore point made at the start (Control Panel > Recovery > Open System Restore). The vendor update tool (Dell Command Update / Lenovo System Update / HP Image Assistant) stays installed and can be removed in Settings > Apps."
+}
+# ============================================================================
+#  Module 60 - Extra tuning: network/DNS, services and tasks, misc checks
+# ============================================================================
+
+# ---------------------------------------------------------------------------
+# 1. Network tuning
+# ---------------------------------------------------------------------------
+function Get-TUMedian([double[]]$Values) {
+    $v = @($Values | Sort-Object)
+    if ($v.Count -eq 0) { return $null }
+    $m = [int][math]::Floor($v.Count / 2)
+    if ($v.Count % 2 -eq 1) { return [double]$v[$m] }
+    return ([double]$v[$m - 1] + [double]$v[$m]) / 2
+}
+
+# Time A lookups against one DNS server. Returns @{ Server; Median; Fails; Ok }
+function Measure-TUDnsServer([string]$Server, [string[]]$Domains, [int]$Rounds = 2) {
+    $times = New-Object System.Collections.Generic.List[double]
+    $fails = 0
+    for ($r = 1; $r -le $Rounds; $r++) {
+        foreach ($d in ($Domains | Sort-Object { Get-Random })) {
+            try {
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                $res = Resolve-DnsName -Name $d -Server $Server -Type A -DnsOnly -NoHostsFile -QuickTimeout -ErrorAction Stop
+                $sw.Stop()
+                if ($res) { $times.Add($sw.Elapsed.TotalMilliseconds) } else { $fails++ }
+            } catch { $fails++ }
+        }
+    }
+    $med = Get-TUMedian $times.ToArray()
+    $ok = ($fails -le 2) -and ($null -ne $med)
+    return @{ Server = $Server; Median = $med; Fails = $fails; Ok = $ok }
+}
+
+function Invoke-NetworkTune {
+    # --- Wi-Fi power saving off while plugged in (power plan setting) ---
+    try {
+        [void](Invoke-Exe 'powercfg.exe' '/setacvalueindex SCHEME_CURRENT 19cbb8fa-5279-450e-9fac-8a3d5fedd0c1 12bbebe6-58d6-4636-95bb-3217ef867c1a 0' 2)
+        [void](Invoke-Exe 'powercfg.exe' '/setactive SCHEME_CURRENT' 2)
+        Add-Action "Wi-Fi adapter power saving turned off while plugged in (steadier Wi-Fi speed)."
+        Add-Undo "Wi-Fi power saving: Control Panel > Power Options > Change plan settings > Advanced > Wireless Adapter Settings > Power Saving Mode."
+    } catch { Write-TU "Wi-Fi power setting skipped: $($_.Exception.Message)" 'DarkYellow' }
+
+    # --- Stop Windows turning network cards off to save power ---
+    try {
+        if (Get-Command Get-NetAdapterPowerManagement -ErrorAction SilentlyContinue) {
+            $changed = @()
+            $adapters = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })
+            foreach ($a in $adapters) {
+                try {
+                    $pm = Get-NetAdapterPowerManagement -Name $a.Name -ErrorAction Stop
+                    if ($pm.AllowComputerToTurnOffDevice -eq 'Enabled') {
+                        Set-NetAdapterPowerManagement -Name $a.Name -AllowComputerToTurnOffDevice Disabled -ErrorAction Stop
+                        $changed += $a.Name
+                    }
+                } catch { }
+            }
+            if ($changed.Count -gt 0) {
+                Add-Action ("Network adapter(s) no longer powered off to save energy: " + ($changed -join ', '))
+                Add-Undo "Adapter power saving: Device Manager > network adapter > Properties > Power Management > tick 'Allow the computer to turn off this device to save power'."
+            }
+        }
+    } catch { }
+
+    # --- Delivery Optimization: do not upload updates to other PCs ---
+    try {
+        $p = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization'
+        $old = (Get-ItemProperty -Path $p -Name DODownloadMode -ErrorAction SilentlyContinue).DODownloadMode
+        if ($old -ne 0) {
+            Backup-RegKey 'HKLM\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization'
+            Set-Reg $p 'DODownloadMode' 0 'DWord'
+            Add-Action "Windows Update peer sharing (Delivery Optimization) turned off, so this PC no longer uses your internet to upload updates to strangers."
+            Add-Undo "Delivery Optimization: delete the DODownloadMode value under HKLM\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization (previous value: $old), or Settings > Windows Update > Advanced options > Delivery Optimization."
+        }
+    } catch { }
+
+    # --- DNS benchmark ---
+    try {
+        $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+        if ($cs -and $cs.PartOfDomain) { Write-TU "Domain-joined PC: DNS left alone." 'DarkGray'; return }
+        if (-not (Get-Command Resolve-DnsName -ErrorAction SilentlyContinue) -or -not (Get-Command Set-DnsClientServerAddress -ErrorAction SilentlyContinue)) { return }
+
+        $domains = 'google.com','youtube.com','microsoft.com','minecraft.net','amazon.com','wikipedia.org','reddit.com','discord.com'
+        $public  = '1.1.1.1','8.8.8.8'
+        $cfgs = @(Get-NetIPConfiguration -ErrorAction SilentlyContinue | Where-Object {
+            $_.IPv4DefaultGateway -and $_.NetAdapter -and $_.NetAdapter.Status -eq 'Up' })
+        if ($cfgs.Count -eq 0) { Write-TU "No active network with a gateway; DNS test skipped." 'DarkGray'; return }
+
+        # Public servers only need testing once.
+        $pubRes = @{}
+        foreach ($s in $public) { $pubRes[$s] = Measure-TUDnsServer $s $domains 2 }
+        $okPub = @($pubRes.Values | Where-Object { $_.Ok } | Sort-Object { $_.Median })
+        $pubText = ($public | ForEach-Object { if ($pubRes[$_].Median) { "{0} {1:N0} ms ({2} failed)" -f $_, $pubRes[$_].Median, $pubRes[$_].Fails } else { "$_ unreachable" } }) -join '; '
+
+        foreach ($c in $cfgs) {
+            $idx = $c.InterfaceIndex
+            $name = $c.InterfaceAlias
+            $cur = @()
+            try { $cur = @((Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction Stop).ServerAddresses) } catch { }
+            $curRes = @()
+            foreach ($s in $cur) {
+                if ($public -contains $s) { $curRes += $pubRes[$s] } else { $curRes += (Measure-TUDnsServer $s $domains 2) }
+            }
+            $curOk = @($curRes | Where-Object { $_.Ok } | Sort-Object { $_.Median })
+            $curText = if ($curRes.Count -gt 0) { ($curRes | ForEach-Object { if ($_.Median) { "{0} {1:N0} ms ({2} failed)" -f $_.Server, $_.Median, $_.Fails } else { "$($_.Server) unreachable" } }) -join '; ' } else { 'none set' }
+
+            $change = $false
+            $why = ''
+            if ($okPub.Count -gt 0) {
+                $best = $okPub[0]
+                if ($curOk.Count -eq 0) { $change = $true; $why = 'the current DNS was failing or unreachable' }
+                else {
+                    $cm = [double]$curOk[0].Median; $bm = [double]$best.Median
+                    if ($cm -gt $bm * 1.25 -and ($cm - $bm) -gt 15) { $change = $true; $why = ("{0:N0} ms vs {1:N0} ms" -f $bm, $cm) }
+                }
+            }
+            if ($change) {
+                $primary = $okPub[0].Server
+                $secondary = ($public | Where-Object { $_ -ne $primary } | Select-Object -First 1)
+                try {
+                    Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @($primary, $secondary) -ErrorAction Stop
+                    Add-Action ("Faster DNS (web address lookup) set on '$name': $primary then $secondary ($why). Test results: current [$curText]; public [$pubText].")
+                    $oldTxt = if ($cur.Count -gt 0) { ($cur -join ', ') } else { 'automatic' }
+                    Add-Undo ("DNS on '$name': previous servers were $oldTxt. To go back: Set-DnsClientServerAddress -InterfaceIndex $idx -ResetServerAddresses (automatic), or Settings > Network > adapter > DNS server assignment.")
+                } catch { Write-TU "Could not change DNS on ${name}: $($_.Exception.Message)" 'DarkYellow' }
+            } else {
+                Add-Action ("DNS speed test on '$name': current [$curText]; public [$pubText]. Current DNS is fine, left unchanged.")
+            }
+        }
+        try { Clear-DnsClientCache -ErrorAction SilentlyContinue } catch { }
+    } catch { Write-TU "DNS benchmark skipped: $($_.Exception.Message)" 'DarkYellow' }
+}
+
+# ---------------------------------------------------------------------------
+# 2. Services and scheduled tasks
+# ---------------------------------------------------------------------------
+function Invoke-ServiceTaskTune {
+    # --- telemetry / CEIP scheduled tasks ---
+    $tasks = @(
+        @('\Microsoft\Windows\Application Experience\', 'Microsoft Compatibility Appraiser'),
+        @('\Microsoft\Windows\Application Experience\', 'ProgramDataUpdater'),
+        @('\Microsoft\Windows\Application Experience\', 'StartupAppTask'),
+        @('\Microsoft\Windows\Customer Experience Improvement Program\', 'Consolidator'),
+        @('\Microsoft\Windows\Customer Experience Improvement Program\', 'UsbCeip'),
+        @('\Microsoft\Windows\Autochk\', 'Proxy'),
+        @('\Microsoft\Windows\DiskDiagnostic\', 'Microsoft-Windows-DiskDiagnosticDataCollector'),
+        @('\Microsoft\Windows\Feedback\Siuf\', 'DmClient'),
+        @('\Microsoft\Windows\Feedback\Siuf\', 'DmClientOnScenarioDownload'),
+        @('\Microsoft\Windows\Windows Error Reporting\', 'QueueReporting'),
+        @('\Microsoft\Windows\Maps\', 'MapsUpdateTask')
+    )
+    $disabledTasks = @()
+    foreach ($t in $tasks) {
+        try {
+            $st = Get-ScheduledTask -TaskPath $t[0] -TaskName $t[1] -ErrorAction Stop
+            if ($st.State -ne 'Disabled') {
+                [void](Disable-ScheduledTask -TaskPath $t[0] -TaskName $t[1] -ErrorAction Stop)
+                $disabledTasks += ($t[0] + $t[1])
+            }
+        } catch { }
+    }
+    if ($disabledTasks.Count -gt 0) {
+        Add-Action ("Turned off $($disabledTasks.Count) telemetry/diagnostic scheduled tasks that waste disk and CPU in the background: " + ($disabledTasks -join '; '))
+        Add-Undo "Scheduled tasks: open Task Scheduler > Task Scheduler Library > the folder (e.g. Microsoft > Windows > Application Experience) > right-click the task > Enable. Tasks turned off: $($disabledTasks -join '; ')"
+    }
+
+    # --- services: Automatic -> Manual (or Disabled for a few useless ones) ---
+    $never = '(?i)audio|sound|realtek|wlan|wi-?fi|wireless|bluetooth|bth|display|graphic|nvidia|nvcontainer|amd|radeon|intel|touchpad|synaptics|elan|hotkey|function key|atk|keyboard|defender|antivirus|security|sense|mcafee ?(?!webadvisor)|norton|kaspersky|avast|avg|bitdefender|windows update|wuauserv|usosvc|bits|xbox|gaming|power|battery|thermal|firewall|mpssvc|winmgmt|wscsvc'
+    $targets = @(
+        @{ Name = 'MapsBroker'; Mode = 'Manual' },
+        @{ Name = 'RetailDemo'; Mode = 'Disabled'; Stop = $true },
+        @{ Name = 'Fax'; Mode = 'Manual' },
+        @{ Name = 'WMPNetworkSvc'; Mode = 'Manual' },
+        @{ Name = 'RemoteRegistry'; Mode = 'Disabled' },
+        @{ Name = 'lfsvc'; Mode = 'Manual' },
+        @{ Name = 'WerSvc'; Mode = 'Manual' },
+        @{ Name = 'PcaSvc'; Mode = 'Manual' }
+    )
+    $changed = @()
+    $svcAll = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue)
+    foreach ($t in $targets) {
+        try {
+            $s = $svcAll | Where-Object { $_.Name -eq $t.Name } | Select-Object -First 1
+            if (-not $s -or $s.StartMode -ne 'Auto') { continue }
+            Set-Service -Name $t.Name -StartupType $t.Mode -ErrorAction Stop
+            if ($t.Stop -and $s.State -eq 'Running') { Stop-Service -Name $t.Name -Force -ErrorAction SilentlyContinue }
+            $changed += ("{0} ({1} -> {2})" -f $s.DisplayName, 'Automatic', $t.Mode)
+            Add-Undo ("Service '{0}' ({1}): was Automatic. services.msc > {1} > Properties > Startup type > Automatic." -f $s.DisplayName, $t.Name)
+        } catch { }
+    }
+
+    $oemRx = '(?i)SupportAssist|Dell Data Vault|Dell Digital Delivery|Dell TechHub|HP Analytics|HP Insights|HP Diagnostics|HP App Helper|HP System Info|HPAppHelperCap|HP Comm Recover|Touchpoint Analytics|Lenovo Vantage|ImController|LenovoVantageService|Lenovo Smart Standby|Acer Jumpstart|Acer Quick Access|ASUS Optimization|ArmouryCrate|ASUS Link|McAfee WebAdvisor|Booking|Dropbox Update|Adobe Acrobat Update|Adobe ARM|AdobeARMservice|Google Update|edgeupdate|gupdate|MozillaMaintenance|Steam Client Service'
+    foreach ($s in $svcAll) {
+        try {
+            if ($s.StartMode -ne 'Auto') { continue }
+            $label = "$($s.DisplayName) $($s.Name)"
+            if ($label -notmatch $oemRx) { continue }
+            # Protected categories win, except the explicitly listed McAfee WebAdvisor.
+            if ($label -match $never -and $label -notmatch '(?i)WebAdvisor|Update|Booking|Touchpoint|Analytics|Insights|Diagnostics') { continue }
+            if ($label -match '(?i)Windows Update|wuauserv|bits|xbox|gaming|audio|wlan|bluetooth|touchpad|hotkey|battery|power') { continue }
+            Set-Service -Name $s.Name -StartupType Manual -ErrorAction Stop
+            $changed += ("{0} (Automatic -> Manual)" -f $s.DisplayName)
+            Add-Undo ("Service '{0}' ({1}): was Automatic. services.msc > {1} > Properties > Startup type > Automatic." -f $s.DisplayName, $s.Name)
+        } catch { }
+    }
+    if ($changed.Count -gt 0) {
+        Add-Action ("Set $($changed.Count) background services to start only when needed (they are not removed or stopped): " + ($changed -join '; '))
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 3. Extra checks and tweaks
+# ---------------------------------------------------------------------------
+function Get-TUExtensionName([string]$VerDir) {
+    try {
+        $mf = Join-Path $VerDir 'manifest.json'
+        if (-not (Test-Path -LiteralPath $mf)) { return $null }
+        $m = Get-Content -LiteralPath $mf -Raw -ErrorAction Stop | ConvertFrom-Json
+        $n = [string]$m.name
+        if ($n -match '^__MSG_(.+)__$') {
+            $key = $Matches[1]
+            foreach ($loc in 'en','en_US','en_GB') {
+                $f = Join-Path $VerDir "_locales\$loc\messages.json"
+                if (Test-Path -LiteralPath $f) {
+                    $j = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+                    $prop = $j.PSObject.Properties | Where-Object { $_.Name -ieq $key } | Select-Object -First 1
+                    if ($prop -and $prop.Value.message) { return [string]$prop.Value.message }
+                }
+            }
+            return $null
+        }
+        return $n
+    } catch { return $null }
+}
+
+function Invoke-ExtraTune {
+    # --- Hibernation file: reduced keeps Fast Startup but frees space ---
+    try {
+        $hf = Join-Path ($env:SystemDrive + '\') 'hiberfil.sys'
+        $item = Get-Item -LiteralPath $hf -Force -ErrorAction SilentlyContinue
+        if ($item) {
+            $beforeGB = [math]::Round($item.Length / 1GB, 2)
+            $ram = 0; if ($TU_Info.RamGB) { $ram = [double]$TU_Info.RamGB }
+            if ($ram -gt 0 -and $beforeGB -le ($ram * 0.55)) {
+                Write-TU "Hibernation file already reduced ($beforeGB GB)." 'DarkGray'
+            } else {
+                [void](Invoke-Exe 'powercfg.exe' '/h /type reduced' 2)
+                $after = Get-Item -LiteralPath $hf -Force -ErrorAction SilentlyContinue
+                $afterGB = if ($after) { [math]::Round($after.Length / 1GB, 2) } else { 0 }
+                if ($afterGB -lt $beforeGB) {
+                    Add-Action "Hibernation file shrunk from $beforeGB GB to $afterGB GB (Fast Startup still works)."
+                    Add-Undo "Hibernation size: run 'powercfg /h /type full' in an admin command prompt."
+                }
+            }
+        }
+    } catch { }
+
+    # --- Memory integrity / VBS (report only) ---
+    try {
+        $hv = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' -Name Enabled -ErrorAction SilentlyContinue).Enabled
+        $vbs = $null
+        try { $vbs = (Get-CimInstance -Namespace 'root\Microsoft\Windows\DeviceGuard' -ClassName Win32_DeviceGuard -ErrorAction Stop).VirtualizationBasedSecurityStatus } catch { }
+        if ($hv -eq 1 -or $vbs -eq 2) {
+            Add-Finding "Memory integrity / virtualization-based security is ON. It protects against attacks but can cost roughly 5-15% game speed on older CPUs. We did NOT change it. Microsoft says gamers may turn it off in Windows Security > Device security > Core isolation > Memory integrity, at some security cost."
+        }
+    } catch { }
+
+    # --- Graphics driver age ---
+    try {
+        foreach ($g in @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)) {
+            if (-not $g.DriverDate -or -not $g.Name) { continue }
+            if ($g.Name -match '(?i)basic|remote|virtual|mirror|displaylink') { continue }
+            $dd = $g.DriverDate
+            if ($dd -is [string]) { $dd = [Management.ManagementDateTimeConverter]::ToDateTime($dd) }
+            if ($dd -lt (Get-Date).AddYears(-2)) {
+                $url = 'https://www.intel.com/content/www/us/en/support/detect.html'
+                if ($g.Name -match '(?i)nvidia|geforce') { $url = 'https://www.nvidia.com/drivers' }
+                elseif ($g.Name -match '(?i)amd|radeon|ati') { $url = 'https://www.amd.com/support' }
+                Add-Finding ("The graphics driver for '$($g.Name)' is from $($dd.ToString('yyyy-MM-dd')) (over 2 years old). A newer one can help games like Minecraft. Download from: $url")
+            }
+        }
+    } catch { }
+
+    # --- Browser extensions inventory (report only) ---
+    try {
+        $skip = @('nmmhkkegccagdldgiimedpiccmgmieda','apdfllckaahabafndbhieahigkjlhalf','blpcfgokakmgnkcojhhkbfbldkacnbeo','pjkljhegncpnkpknbcohdijeoejaedia','felcaaldnbdncclmgdcncolpebgiejap','aapocclcgogkmnckokdopfmhonfmgoek','aohghmighlieiainnegkcijnilaiicmi','ghbmnnjooekpmoecnnnilnnbdlolhkhi','mhjfbmdgcfjbbpaeojofohoefgiehjai','nkeimhogjdpnpccoofpliimaahmaaome')
+        $browsers = @(
+            @{ N = 'Chrome'; P = (Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data') },
+            @{ N = 'Edge';   P = (Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\User Data') },
+            @{ N = 'Brave';  P = (Join-Path $env:LOCALAPPDATA 'BraveSoftware\Brave-Browser\User Data') }
+        )
+        $adRx = '(?i)search|coupon|shopping|deal|pdf convert|converter|weather|maps|tab|new tab|manual|recipe|package track|savings|price'
+        foreach ($b in $browsers) {
+            if (-not (Test-Path -LiteralPath $b.P)) { continue }
+            $seen = @{}
+            $list = @()
+            foreach ($prof in @(Get-ChildItem -LiteralPath $b.P -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'Default' -or $_.Name -like 'Profile *' })) {
+                $ext = Join-Path $prof.FullName 'Extensions'
+                foreach ($e in @(Get-ChildItem -LiteralPath $ext -Directory -ErrorAction SilentlyContinue)) {
+                    if ($skip -contains $e.Name -or $seen.ContainsKey($e.Name)) { continue }
+                    $ver = Get-ChildItem -LiteralPath $e.FullName -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                    if (-not $ver) { continue }
+                    $nm = Get-TUExtensionName $ver.FullName
+                    if (-not $nm) { $nm = "(unnamed, id $($e.Name))" }
+                    $seen[$e.Name] = $true
+                    $list += $nm
+                }
+            }
+            if ($list.Count -eq 0) { continue }
+            $sus = @($list | Where-Object { $_ -match $adRx })
+            if ($list.Count -gt 5 -or $sus.Count -gt 0) {
+                $msg = "$($b.N) has $($list.Count) extensions installed: " + ($list -join ', ') + ". Each one slows page loading."
+                if ($sus.Count -gt 0) { $msg += " These look like possible adware/shopping/search add-ons: " + ($sus -join ', ') + "." }
+                $msg += " We did not remove anything. Remove ones you do not recognise: $($b.N) menu > Extensions > Manage extensions > Remove."
+                Add-Finding $msg
+            }
+        }
+    } catch { }
+
+    # --- Default search engine hijack check ---
+    try {
+        $prefs = @(
+            @{ N = 'Chrome'; P = (Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data\Default\Preferences') },
+            @{ N = 'Edge';   P = (Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\User Data\Default\Preferences') }
+        )
+        foreach ($b in $prefs) {
+            if (-not (Test-Path -LiteralPath $b.P)) { continue }
+            try {
+                $j = Get-Content -LiteralPath $b.P -Raw -ErrorAction Stop | ConvertFrom-Json
+                $t = $j.default_search_provider_data.template_url_data
+                if (-not $t -or -not $t.url) { continue }
+                if ($t.url -notmatch '(?i)google\.|bing\.|duckduckgo\.|yahoo\.|ecosia\.|brave\.') {
+                    Add-Finding ("$($b.N)'s default search engine is set to '$($t.keyword)' ($($t.url)), which is not a well-known one and may be a hijacker. Fix: $($b.N) Settings > Search engine > Manage search engines > pick Google or Bing as default and remove the unknown one.")
+                }
+            } catch { }
+        }
+    } catch { }
+
+    # --- Restart tip ---
+    try {
+        if ($TU_Info.UptimeDays -and [double]$TU_Info.UptimeDays -gt 7) {
+            Add-Finding ("This PC had been running for {0:N0} days without a restart. Restart it at least once a week to keep it fast." -f [double]$TU_Info.UptimeDays)
+        }
+    } catch { }
+}
+# ---------------------------------------------------------------------------
+# 7. Advanced tweaks (research-driven extra layer)
+#
+# Sources consulted (ideas only, own code):
+#  - Chris Titus Tech winutil, config/tweaks.json (Telemetry, Activity, WindowsAI,
+#    EdgeDebloat, SvcHostSplitting, DisableExplorerAutoDiscovery, ReservedStorage)
+#  - Raphire Win11Debloat (Copilot/Recall policies, Bing/web search, Edge AI)
+#  - Sophia Script / O&O ShutUp10++ (advertising ID, tailored experiences,
+#    feedback prompts, activity history, search highlights)
+#  - Microsoft Learn: Defender Set-MpPreference (ScanAvgCPULoadFactor,
+#    EnableLowCpuPriority), WindowsAI/WindowsCopilot policy CSP, Edge/Chrome
+#    enterprise policies (SleepingTabs, NewTabPageContent, HighEfficiencyMode),
+#    'fsutil behavior disablelastaccess', 'Optimizations for windowed games',
+#    Windows Update active hours.
+#
+# Deliberately NOT done: VBS/Memory integrity, Defender/Update/firewall/UAC/
+# SmartScreen/Spectre changes, Nagle, Teredo, Win32PrioritySeparation and
+# dynamic-tick (placebo), SysMain off, memory compression off, PowerThrottlingOff
+# (already inactive on the High/Ultimate plans set earlier; would hurt battery).
+# ---------------------------------------------------------------------------
+
+function Get-TURegValue([string]$Path, [string]$Name) {
+    try { return (Get-ItemProperty -Path $Path -Name $Name -ErrorAction Stop).$Name } catch { return $null }
+}
+
+function Invoke-AdvancedTweaks {
+    $diskType = 'Unknown'; if ($TU_Info.ContainsKey('DiskType') -and $TU_Info.DiskType) { $diskType = [string]$TU_Info.DiskType }
+    $ramGB = 0; if ($TU_Info.ContainsKey('RamGB') -and $TU_Info.RamGB) { $ramGB = [double]$TU_Info.RamGB }
+
+    # 1. Defender: same protection, but scans use less CPU and run at low priority
+    try {
+        if (Get-Command Set-MpPreference -ErrorAction SilentlyContinue) {
+            $mp = Get-MpPreference -ErrorAction Stop
+            $oldLoad = $mp.ScanAvgCPULoadFactor
+            if ($oldLoad -gt 30 -or -not $mp.EnableLowCpuPriority) {
+                Set-MpPreference -ScanAvgCPULoadFactor 30 -ErrorAction Stop
+                try { Set-MpPreference -EnableLowCpuPriority $true -ErrorAction Stop } catch { }
+                Add-Action "Microsoft Defender still protects fully, but its background scans now use at most about 30% CPU and run at low priority, so games and the browser stay smooth while it scans."
+                Add-Undo "Defender scan CPU limit: in an admin PowerShell run 'Set-MpPreference -ScanAvgCPULoadFactor $oldLoad -EnableLowCpuPriority `$false'."
+            }
+        }
+    } catch { Write-TU "Defender CPU limit skipped: $($_.Exception.Message)" 'DarkYellow' }
+
+    # 2. Browser memory savers: sleeping tabs, no heavy news feed, no sidebar, no prelaunch
+    try {
+        Backup-RegKey 'HKLM\SOFTWARE\Policies\Microsoft\Edge'
+        Backup-RegKey 'HKLM\SOFTWARE\Policies\Google\Chrome'
+        $edge = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
+        Set-Reg $edge 'SleepingTabsEnabled' 1
+        Set-Reg $edge 'SleepingTabsTimeout' 300
+        Set-Reg $edge 'NewTabPageContentEnabled' 0
+        Set-Reg $edge 'HubsSidebarEnabled' 0
+        Set-Reg $edge 'ShowRecommendationsEnabled' 0
+        Set-Reg $edge 'EdgeShoppingAssistantEnabled' 0
+        Set-Reg $edge 'HideFirstRunExperience' 1
+        Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\MicrosoftEdge\Main' 'AllowPrelaunch' 0
+        Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\MicrosoftEdge\TabPreloader' 'AllowTabPreloading' 0
+        Set-Reg 'HKLM:\SOFTWARE\Policies\Google\Chrome' 'HighEfficiencyModeEnabled' 1
+        Add-Action "Browsers use less memory: Edge puts unused tabs to sleep after 5 minutes, its news feed, sidebar and shopping pop-ups are off, and it no longer preloads itself; Chrome's Memory Saver is on."
+        Add-Undo "Browser memory settings: delete the values SleepingTabsEnabled, SleepingTabsTimeout, NewTabPageContentEnabled, HubsSidebarEnabled, ShowRecommendationsEnabled, EdgeShoppingAssistantEnabled, HideFirstRunExperience under HKLM\SOFTWARE\Policies\Microsoft\Edge, the keys HKLM\SOFTWARE\Policies\Microsoft\MicrosoftEdge\Main and \TabPreloader, and HighEfficiencyModeEnabled under HKLM\SOFTWARE\Policies\Google\Chrome (backups in $TU_Backup)."
+    } catch { Write-TU "Browser tweaks skipped: $($_.Exception.Message)" 'DarkYellow' }
+
+    # 3. Copilot, Recall and other AI features off (they use RAM/CPU/disk in the background)
+    try {
+        Backup-RegKey 'HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsAI'
+        Set-Reg 'HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot' 'TurnOffWindowsCopilot' 1
+        Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot' 'TurnOffWindowsCopilot' 1
+        Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'ShowCopilotButton' 0
+        Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI' 'DisableAIDataAnalysis' 1
+        Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI' 'AllowRecallEnablement' 0
+        Set-Reg 'HKCU:\Software\Policies\Microsoft\Windows\WindowsAI' 'DisableAIDataAnalysis' 1
+        Set-Reg 'HKLM:\SOFTWARE\Policies\WindowsNotepad' 'DisableAIFeatures' 1
+        Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'CopilotPageContext' 0
+        Add-Action "Turned off Windows Copilot, Recall snapshots and Notepad AI features, which run in the background and use memory and disk."
+        Add-Undo "AI features: delete the keys HKCU\Software\Policies\Microsoft\Windows\WindowsCopilot, HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot, HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsAI, HKCU\Software\Policies\Microsoft\Windows\WindowsAI and HKLM\SOFTWARE\Policies\WindowsNotepad."
+    } catch { Write-TU "AI feature tweaks skipped: $($_.Exception.Message)" 'DarkYellow' }
+
+    # 4. NTFS: stop writing a 'last opened' timestamp on every file read (big win on HDD)
+    try {
+        $fs = "$env:SystemRoot\System32\fsutil.exe"
+        $q = (& $fs behavior query disablelastaccess 2>&1 | Out-String)
+        $oldLA = 2; if ($q -match '=\s*(\d)') { $oldLA = [int]$Matches[1] }
+        if ($oldLA -ne 1 -and $oldLA -ne 3) {
+            [void](Invoke-Exe $fs 'behavior set disablelastaccess 1' 2)
+            Add-Action "Windows no longer writes a 'last opened' time to a file every time it is read, which cuts a lot of small disk writes and speeds up file access."
+            Add-Undo "Last-access timestamps: in an admin command prompt run 'fsutil behavior set disablelastaccess $oldLA'."
+        }
+        if ($diskType -eq 'HDD') {
+            $q2 = (& $fs 8dot3name query "$($TU_SysDrive):" 2>&1 | Out-String)
+            if ($q2 -notmatch '(?i)state is 1|disabled') {
+                [void](Invoke-Exe $fs "8dot3name set $($TU_SysDrive): 1" 2)
+                Add-Action "Turned off creation of old DOS-style short (8.3) file names on new files, which slows folders with many files on a hard drive."
+                Add-Undo "Short file names: in an admin command prompt run 'fsutil 8dot3name set $($TU_SysDrive): 0'."
+            }
+        }
+    } catch { Write-TU "NTFS tweaks skipped: $($_.Exception.Message)" 'DarkYellow' }
+
+    # 5. Startup: no artificial delay for startup apps, do not reopen last-session apps
+    try {
+        $ser = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize'
+        Set-Reg $ser 'StartupDelayInMSec' 0
+        Set-Reg $ser 'WaitForIdleState' 0
+        $oldRA = Get-TURegValue 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon' 'RestartApps'
+        Set-Reg 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon' 'RestartApps' 0
+        Add-Action "Removed Windows' built-in 10-second delay before startup apps load and stopped it from reopening last session's apps at sign-in, so the desktop is usable sooner."
+        $raUndo = 'delete it'; if ($null -ne $oldRA) { $raUndo = "set it to $oldRA" }
+        Add-Undo "Startup delay: delete the key HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize. Reopen apps at sign-in: Settings > Accounts > Sign-in options > 'Automatically save my restartable apps' (registry HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon RestartApps: $raUndo)."
+    } catch { }
+
+    # 6. Network throttling for multimedia off (helps online games and streaming while downloading)
+    try {
+        $sp = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'
+        $oldNT = Get-TURegValue $sp 'NetworkThrottlingIndex'
+        Set-Reg $sp 'NetworkThrottlingIndex' ([int32]-1)
+        $ntUndo = 10; if ($null -ne $oldNT) { $ntUndo = $oldNT }
+        Add-Action "Turned off Windows' network throttling for games and media, so network traffic is not slowed down while a game or video is playing."
+        Add-Undo "Network throttling: set HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile NetworkThrottlingIndex back to $ntUndo (DWORD, decimal)."
+    } catch { }
+
+    # 7. Fewer svchost processes on 4-8 GB machines (lower memory overhead)
+    try {
+        if ($ramGB -gt 3.6 -and $ramGB -le 8.5) {
+            $ctl = 'HKLM:\SYSTEM\CurrentControlSet\Control'
+            $oldSplit = Get-TURegValue $ctl 'SvcHostSplitThresholdInKB'
+            $kb = [int][math]::Ceiling($ramGB * 1048576) + 1048576
+            if ($null -eq $oldSplit -or [int64]$oldSplit -lt $kb) {
+                Set-Reg $ctl 'SvcHostSplitThresholdInKB' $kb
+                $old = 3670016; if ($null -ne $oldSplit) { $old = $oldSplit }
+                Add-Action ("With only {0} GB of memory, Windows services now share fewer background 'Service Host' processes, saving some memory (takes effect after the restart)." -f $ramGB)
+                Add-Undo "Service host grouping: set HKLM\SYSTEM\CurrentControlSet\Control SvcHostSplitThresholdInKB back to $old (DWORD, decimal) and restart."
+            }
+        }
+    } catch { }
+
+    # 8. Explorer: stop folder-type guessing (folders like Downloads open faster)
+    try {
+        $bag = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags\AllFolders\Shell'
+        Backup-RegKey 'HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags\AllFolders'
+        Set-Reg $bag 'FolderType' 'NotSpecified' 'String'
+        Add-Action "File Explorer no longer scans every folder's contents to guess its type, so big folders like Downloads open faster."
+        Add-Undo "Explorer folder type: delete the value FolderType under HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags\AllFolders\Shell."
+    } catch { }
+
+    # 9. Windowed games: Microsoft's 'Optimizations for windowed games' (flip model for DX10/11 windowed games)
+    try {
+        $gp = 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'
+        $cur = [string](Get-TURegValue $gp 'DirectXUserGlobalSettings')
+        if ($cur -notmatch 'SwapEffectUpgradeEnable=1') {
+            $new = ($cur -replace 'SwapEffectUpgradeEnable=\d;?', '')
+            if ($new -and -not $new.EndsWith(';')) { $new += ';' }
+            $new += 'SwapEffectUpgradeEnable=1;'
+            Set-Reg $gp 'DirectXUserGlobalSettings' $new 'String'
+            Add-Action "Turned on Windows 'Optimizations for windowed games', which lowers lag and raises frame rate for games played in a window or borderless window."
+            Add-Undo "Windowed games optimization: Settings > System > Display > Graphics > Advanced graphics settings (or 'Change default graphics settings') > Optimizations for windowed games > Off."
+        }
+    } catch { }
+
+    # 10. Privacy-related background work: telemetry level, ad ID, tailored tips, feedback prompts, activity history
+    try {
+        Backup-RegKey 'HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection'
+        Backup-RegKey 'HKLM\SOFTWARE\Policies\Microsoft\Windows\System'
+        Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' 'AllowTelemetry' 1
+        Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' 'DoNotShowFeedbackNotifications' 1
+        Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo' 'DisabledByGroupPolicy' 1
+        Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo' 'Enabled' 0
+        Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy' 'TailoredExperiencesWithDiagnosticDataEnabled' 0
+        Set-Reg 'HKCU:\Software\Microsoft\Siuf\Rules' 'NumberOfSIUFInPeriod' 0
+        Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'PublishUserActivities' 0
+        Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'UploadUserActivities' 0
+        Set-Reg 'HKCU:\Software\Microsoft\Input\TIPC' 'Enabled' 0
+        Set-Reg 'HKCU:\Software\Microsoft\InputPersonalization' 'RestrictImplicitInkCollection' 1
+        Set-Reg 'HKCU:\Software\Microsoft\InputPersonalization' 'RestrictImplicitTextCollection' 1
+        Add-Action "Set Windows diagnostic data to the minimum ('Required'), and turned off the advertising ID, tailored tips, feedback pop-ups, activity history and typing data collection - less background CPU, disk and network use."
+        Add-Undo "Diagnostics/privacy: delete the keys HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection and HKLM\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo and the values PublishUserActivities/UploadUserActivities under HKLM\SOFTWARE\Policies\Microsoft\Windows\System; other switches are in Settings > Privacy & security > General / Diagnostics & feedback / Activity history."
+    } catch { }
+
+    # 11. Search box: no web/Bing results, no 'search highlights' animations
+    try {
+        Backup-RegKey 'HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Search'
+        $ws = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search'
+        Set-Reg $ws 'AllowCloudSearch' 0
+        Set-Reg $ws 'ConnectedSearchUseWeb' 0
+        Set-Reg $ws 'DisableWebSearch' 1
+        Set-Reg $ws 'EnableDynamicContentInWSB' 0
+        Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search' 'BingSearchEnabled' 0
+        Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\SearchSettings' 'IsDynamicSearchBoxEnabled' 0
+        Add-Action "Start menu search now looks only on this PC (no slow Bing web results or animated 'search highlights'), so it answers faster."
+        Add-Undo "Search web results: delete the key HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Search and set HKCU\Software\Microsoft\Windows\CurrentVersion\Search BingSearchEnabled to 1."
+    } catch { }
+
+    # 12. Windows Update: never restart during the day/evening, no 'early' feature downloads
+    try {
+        $ux = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
+        $oldS = Get-TURegValue $ux 'ActiveHoursStart'; $oldE = Get-TURegValue $ux 'ActiveHoursEnd'
+        Set-Reg $ux 'SmartActiveHoursState' 0
+        Set-Reg $ux 'ActiveHoursStart' 8
+        Set-Reg $ux 'ActiveHoursEnd' 2
+        Set-Reg $ux 'IsContinuousInnovationOptedIn' 0
+        Add-Action "Windows Update active hours set to 8 AM - 2 AM, so updates install but never restart the laptop in the middle of a game or browsing; optional 'get the latest updates early' previews are off."
+        Add-Undo "Active hours: Settings > Windows Update > Advanced options > Active hours (was start=$oldS end=$oldE; 'Automatically' to restore)."
+    } catch { }
+
+    # 13. Fast Startup off on SSD laptops: every shutdown becomes a clean start (fixes slowdowns
+    #     and driver glitches that build up over 'weeks of uptime'). Kept on HDD where boot time would suffer.
+    try {
+        if ($diskType -eq 'SSD') {
+            $pw = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power'
+            $oldHB = Get-TURegValue $pw 'HiberbootEnabled'
+            if ($oldHB -ne 0) {
+                Set-Reg $pw 'HiberbootEnabled' 0
+                Add-Action "Turned off Fast Startup (this PC has an SSD, so boot stays quick): shutting down now gives a truly fresh start, clearing the memory leaks and driver glitches that slowly build up."
+                Add-Undo "Fast Startup: Control Panel > Power Options > Choose what the power buttons do > Turn on fast startup (or set HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power HiberbootEnabled to 1)."
+            }
+        }
+    } catch { }
+
+    # 14. Reserved storage: give back ~7 GB only when the disk is nearly full
+    try {
+        $free = Get-FreeGB
+        if ($free -lt 15) {
+            $rc = Invoke-Exe "$env:SystemRoot\System32\Dism.exe" '/Online /Set-ReservedStorageState /State:Disabled /Quiet /NoRestart' 5
+            if ($rc -eq 0) {
+                Add-Action ("The disk was almost full ({0} GB free), so Windows' 'reserved storage' (usually about 7 GB) was released for your files and games." -f $free)
+                Add-Undo "Reserved storage: in an admin command prompt run 'DISM /Online /Set-ReservedStorageState /State:Enabled'."
+            }
+        }
+    } catch { }
+}
+# ============================================================================
 #  Laptop TuneUp - main sequence
 # ============================================================================
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -1959,13 +2760,17 @@ $steps = @(
     @('Scanning for viruses and adware',             { Invoke-SecurityCleanup }),
     @('Preparing Windows Update',                    { Invoke-PreUpdateClean }),
     @('Installing Windows and driver updates',       { Invoke-WindowsUpdate }),
+    @('Updating drivers from the laptop maker',      { Invoke-DriverUpdates }),
     @('Updating installed apps',                     { Invoke-AppUpdates }),
     @('Removing junk apps',                          { Invoke-Debloat }),
     @('Turning off unneeded startup programs',       { Invoke-StartupCleanup }),
     @('Turning off ads and background activity',     { Invoke-PrivacyBackground }),
     @('Deep cleaning junk files',                    { Invoke-DeepClean }),
     @('Tuning Windows for speed and games',          { Invoke-PerformanceTune }),
-    @('Tuning Minecraft',                            { Invoke-MinecraftTune }),
+    @('Speeding up the internet connection',         { Invoke-NetworkTune }),
+    @('Trimming background services and tasks',      { Invoke-ServiceTaskTune }),
+    @('Extra tuning and health checks',              { Invoke-ExtraTune }),
+    @('Applying advanced speed tweaks',              { Invoke-AdvancedTweaks }),
     @('Optimizing the drive',                        { Invoke-DriveOptimize }),
     @('Writing the report',                          { Write-FinalReport })
 )
@@ -1973,6 +2778,8 @@ $total = $steps.Count
 for ($i = 0; $i -lt $total; $i++) {
     $name = $steps[$i][0]
     Set-TUStatus ("{0}|{1}|{2}" -f ($i + 1), $total, $name)
+    $fn = ($steps[$i][1].ToString().Trim() -split '\s')[0]
+    if (-not (Get-Command $fn -ErrorAction SilentlyContinue)) { Write-TU "Skipping '$name' (not included in this build)" 'DarkGray'; continue }
     Invoke-Step $name $steps[$i][1]
 }
 

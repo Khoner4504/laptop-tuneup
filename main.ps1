@@ -19,13 +19,17 @@ $steps = @(
     @('Scanning for viruses and adware',             { Invoke-SecurityCleanup }),
     @('Preparing Windows Update',                    { Invoke-PreUpdateClean }),
     @('Installing Windows and driver updates',       { Invoke-WindowsUpdate }),
+    @('Updating drivers from the laptop maker',      { Invoke-DriverUpdates }),
     @('Updating installed apps',                     { Invoke-AppUpdates }),
     @('Removing junk apps',                          { Invoke-Debloat }),
     @('Turning off unneeded startup programs',       { Invoke-StartupCleanup }),
     @('Turning off ads and background activity',     { Invoke-PrivacyBackground }),
     @('Deep cleaning junk files',                    { Invoke-DeepClean }),
     @('Tuning Windows for speed and games',          { Invoke-PerformanceTune }),
-    @('Tuning Minecraft',                            { Invoke-MinecraftTune }),
+    @('Speeding up the internet connection',         { Invoke-NetworkTune }),
+    @('Trimming background services and tasks',      { Invoke-ServiceTaskTune }),
+    @('Extra tuning and health checks',              { Invoke-ExtraTune }),
+    @('Applying advanced speed tweaks',              { Invoke-AdvancedTweaks }),
     @('Optimizing the drive',                        { Invoke-DriveOptimize }),
     @('Writing the report',                          { Write-FinalReport })
 )
@@ -33,6 +37,8 @@ $total = $steps.Count
 for ($i = 0; $i -lt $total; $i++) {
     $name = $steps[$i][0]
     Set-TUStatus ("{0}|{1}|{2}" -f ($i + 1), $total, $name)
+    $fn = ($steps[$i][1].ToString().Trim() -split '\s')[0]
+    if (-not (Get-Command $fn -ErrorAction SilentlyContinue)) { Write-TU "Skipping '$name' (not included in this build)" 'DarkGray'; continue }
     Invoke-Step $name $steps[$i][1]
 }
 

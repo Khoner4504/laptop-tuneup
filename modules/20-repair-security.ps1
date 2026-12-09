@@ -246,6 +246,7 @@ function Invoke-TUSilentUninstall($Prog) {
 }
 
 function Invoke-TUAdwareRemoval {
+    if (Test-TUSkip 'Adware') { Add-Action 'Did not uninstall any programs (you chose to keep them).'; return }
     # Known adware / PUPs / scam "optimizers" and "driver updaters" (DisplayName regex).
     $pup = @(
         'Wave ?Browser', 'Wavesor', 'OneLaunch', '^Shift\b', 'Shift Browser', 'Web ?Companion', 'PC App Store',

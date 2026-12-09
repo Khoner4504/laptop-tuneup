@@ -415,8 +415,8 @@ function Write-FinalReport {
     _add '  warnings to sell you something, and Windows already does these jobs itself.'
     _add '- Only one antivirus is needed: the built-in Microsoft Defender.'
     _add '- Close browser tabs you are not using - each tab uses memory.'
-    _add '- Minecraft Java: the free "Sodium" mod (from modrinth.com, installed with the free "Fabric" loader) often doubles'
-    _add '  the frame rate on older laptops. Also keep the render distance at 8-12 chunks.'
+    _add '- In games, lowering resolution/render distance and turning off shadows gives the biggest FPS boost on older laptops.'
+    _add '  Play plugged in - many laptops slow the processor and graphics down a lot on battery.'
     _add ''
 
     if ($TU_Errors.Count -gt 0) {

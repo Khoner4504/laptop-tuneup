@@ -1,7 +1,7 @@
 # ============================================================================
 #  Laptop TuneUp - core helpers (loaded first; modules are appended after this)
 # ============================================================================
-param([switch]$NoReboot, [switch]$CI)
+param([switch]$NoReboot, [switch]$CI, [string]$Skip = '')
 $ErrorActionPreference = 'Continue'
 $ProgressPreference    = 'SilentlyContinue'
 
@@ -112,3 +112,9 @@ $Global:TU_Status = Join-Path $TU_Root 'status.txt'
 function Set-TUStatus([string]$Text) {
     for ($i = 0; $i -lt 5; $i++) { try { [IO.File]::WriteAllText($TU_Status, $Text); return } catch { Start-Sleep -Milliseconds 200 } }
 }
+
+# Things the user unticked on the review screen (comma list of keys:
+# TempFiles, BrowserCache, RecycleBin, CrashDumps, DiskCleanup, JunkApps, Adware, StartupApps)
+$Global:TU_Skip = @($Skip -split '[,; ]+' | Where-Object { $_ })
+function Test-TUSkip([string]$Key) { return ($Global:TU_Skip -contains $Key) }
+if ($TU_Skip.Count -gt 0) { Write-TU ("User chose to keep: " + ($TU_Skip -join ', ')) 'Cyan' }

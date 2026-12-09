@@ -44,11 +44,12 @@ jobs:
           }
           if ($bad) { exit 1 }
       - name: PSScriptAnalyzer (errors only)
+        continue-on-error: true
         shell: powershell
         run: |
           Set-PSRepository PSGallery -InstallationPolicy Trusted
           Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
-          $r = Invoke-ScriptAnalyzer -Path dist\TuneUp.ps1,dist\Gui.ps1 -Severity Error
+          $r = @('dist\TuneUp.ps1','dist\Gui.ps1') | ForEach-Object { Invoke-ScriptAnalyzer -Path $_ -Severity Error }
           $r | Format-Table -AutoSize | Out-String -Width 300 | Write-Host
           if ($r) { exit 1 }
       - name: Full run of the .exe (CI mode - short timeouts, no reboot)

@@ -43,7 +43,7 @@ $fontBig   = New-Object Drawing.Font('Segoe UI', 13, [Drawing.FontStyle]::Bold)
 
 $form = New-Object Windows.Forms.Form
 $form.Text = 'Laptop TuneUp'
-$form.ClientSize = New-Object Drawing.Size(640, 460)
+$form.ClientSize = New-Object Drawing.Size(640, 660)
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedSingle'
 $form.MaximizeBox = $false
@@ -60,23 +60,93 @@ $form.Controls.Add($title)
 
 $body = New-Object Windows.Forms.Label
 $body.Font = $fontBody
-$body.SetBounds(30, 70, 580, 225)
-$body.Text = "This will repair, clean and speed up this laptop.`r`n`r`n" +
-             "  1.  Plug in the charger.`r`n" +
-             "  2.  Save your work and close other programs.`r`n" +
-             "  3.  Click the green button and leave the laptop alone.`r`n`r`n" +
-             "It takes about 1 to 3 hours. When it's finished, the laptop restarts by itself and shows a short report. " +
-             "A safety restore point is made first, so changes can be undone."
+$body.SetBounds(30, 70, 580, 120)
+$body.Text = "This repairs, cleans and speeds up this laptop. Plug in the charger, close other programs, " +
+             "then click the green button and leave it alone for 1 to 3 hours. It restarts by itself when finished.`r`n`r`n" +
+             "Your documents, photos, downloads, passwords and game saves are never touched."
 $form.Controls.Add($body)
+
+# ---- Review screen: everything that would be removed, ticked by default ----
+$review = New-Object Windows.Forms.GroupBox
+$review.Text = 'This will be cleaned up. Untick anything you want to KEEP:'
+$review.Font = $fontBody
+$review.SetBounds(30, 192, 580, 330)
+$form.Controls.Add($review)
+$script:reviewItems = @(
+    @('TempFiles',    'Temporary files',                                         @('%TEMP%', '%WINDIR%\Temp')),
+    @('BrowserCache', 'Browser caches (NOT passwords, history or logins)',       @()),
+    @('RecycleBin',   'Recycle Bin',                                             @()),
+    @('CrashDumps',   'Crash dumps and error reports',                           @('%WINDIR%\Minidump', '%PROGRAMDATA%\Microsoft\Windows\WER')),
+    @('DiskCleanup',  'Old Windows update files and system junk (Disk Cleanup)', @()),
+    @('JunkApps',     'Preinstalled junk apps (Candy Crush, TikTok, Solitaire...)', @()),
+    @('Adware',       'Adware and fake "PC cleaner / driver updater" programs',  @()),
+    @('StartupApps',  'Non-essential programs that start with Windows (turned off, not deleted)', @())
+)
+$script:checks = @{}
+$y = 30
+foreach ($it in $script:reviewItems) {
+    $cb = New-Object Windows.Forms.CheckBox
+    $cb.Text = $it[1]
+    $cb.Checked = $true
+    $cb.Font = $fontBody
+    $cb.SetBounds(16, $y, 550, 32)
+    $review.Controls.Add($cb)
+    $script:checks[$it[0]] = $cb
+    $y += 36
+}
+
+function Get-TUDirSizeGB([string[]]$Paths) {
+    $sum = 0
+    foreach ($p in $Paths) {
+        $p = [Environment]::ExpandEnvironmentVariables($p)
+        if (Test-Path -LiteralPath $p) {
+            $m = Get-ChildItem -LiteralPath $p -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum
+            if ($m.Sum) { $sum += $m.Sum }
+        }
+        [System.Windows.Forms.Application]::DoEvents()
+    }
+    return $sum / 1GB
+}
+function Update-ReviewSizes {
+    try {
+        $local = $env:LOCALAPPDATA
+        $browser = @()
+        foreach ($c in 'Google\Chrome\User Data', 'Microsoft\Edge\User Data', 'BraveSoftware\Brave-Browser\User Data') {
+            $ud = Join-Path $local $c
+            if (Test-Path -LiteralPath $ud) {
+                foreach ($bp in @(Get-ChildItem -LiteralPath $ud -Directory -Force -ErrorAction SilentlyContinue)) {
+                    foreach ($cd in 'Cache', 'Code Cache', 'GPUCache') { $browser += (Join-Path $bp.FullName $cd) }
+                }
+            }
+        }
+        $ff = Join-Path $local 'Mozilla\Firefox\Profiles'
+        if (Test-Path -LiteralPath $ff) { foreach ($fp in @(Get-ChildItem -LiteralPath $ff -Directory -Force -ErrorAction SilentlyContinue)) { $browser += (Join-Path $fp.FullName 'cache2') } }
+        $sizes = @{
+            TempFiles    = Get-TUDirSizeGB @($env:TEMP, (Join-Path $env:SystemRoot 'Temp'))
+            BrowserCache = Get-TUDirSizeGB $browser
+            CrashDumps   = Get-TUDirSizeGB @((Join-Path $env:SystemRoot 'Minidump'), (Join-Path $env:ProgramData 'Microsoft\Windows\WER'), (Join-Path $local 'CrashDumps'))
+        }
+        $rb = 0
+        foreach ($d in [IO.DriveInfo]::GetDrives()) {
+            if ($d.DriveType -eq 'Fixed') { $rb += Get-TUDirSizeGB @((Join-Path $d.RootDirectory.FullName '$Recycle.Bin')) }
+        }
+        $sizes.RecycleBin = $rb
+        foreach ($k in $sizes.Keys) {
+            $cb = $script:checks[$k]
+            if ($cb) { $cb.Text = ("{0}  ({1:N2} GB)" -f $cb.Text, $sizes[$k]) }
+        }
+    } catch {}
+}
+$form.Add_Shown({ if ($script:state -eq 'welcome') { Update-ReviewSizes } })
 
 $warn = New-Object Windows.Forms.Label
 $warn.Font = $fontBody
 $warn.ForeColor = [Drawing.Color]::FromArgb(190, 60, 0)
-$warn.SetBounds(30, 298, 580, 28)
+$warn.SetBounds(30, 528, 580, 28)
 $form.Controls.Add($warn)
 
 $progress = New-Object Windows.Forms.ProgressBar
-$progress.SetBounds(30, 332, 580, 26)
+$progress.SetBounds(30, 528, 580, 26)
 $progress.Minimum = 0; $progress.Maximum = 100
 $progress.Visible = $false
 $form.Controls.Add($progress)
@@ -87,18 +157,18 @@ $startBtn.Font = $fontBig
 $startBtn.BackColor = $green
 $startBtn.ForeColor = [Drawing.Color]::White
 $startBtn.FlatStyle = 'Flat'
-$startBtn.SetBounds(30, 378, 270, 60)
+$startBtn.SetBounds(30, 578, 270, 60)
 $form.Controls.Add($startBtn)
 
 $secondBtn = New-Object Windows.Forms.Button
 $secondBtn.Text = 'Close'
 $secondBtn.Font = $fontBody
-$secondBtn.SetBounds(315, 378, 140, 60)
+$secondBtn.SetBounds(315, 578, 140, 60)
 $form.Controls.Add($secondBtn)
 
 $thirdBtn = New-Object Windows.Forms.Button
 $thirdBtn.Font = $fontBody
-$thirdBtn.SetBounds(470, 378, 140, 60)
+$thirdBtn.SetBounds(470, 578, 140, 60)
 $thirdBtn.Visible = $false
 $form.Controls.Add($thirdBtn)
 
@@ -184,6 +254,9 @@ function Start-TuneUp {
     Remove-Item $Status -Force -ErrorAction SilentlyContinue
     $title.Text = 'Working on it...'
     $warn.Text = ''
+    $script:skipKeys = @($script:checks.Keys | Where-Object { -not $script:checks[$_].Checked })
+    $review.Visible = $false
+    $body.SetBounds(30, 70, 580, 440)
     $progress.Visible = $true
     $progress.Value = 1
     $body.Text = "Getting ready...`r`n`r`nPlease leave the laptop on and plugged in. This window shows each step as it happens."
@@ -193,6 +266,7 @@ function Start-TuneUp {
     $args2 = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"{0}"' -f $Worker))
     if ($NoReboot) { $args2 += '-NoReboot' }
     if ($CI) { $args2 += '-CI' }
+    if ($script:skipKeys.Count -gt 0) { $args2 += '-Skip'; $args2 += ($script:skipKeys -join ',') }
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     try {
         $script:proc = Start-Process -FilePath $ps -ArgumentList $args2 -WindowStyle Hidden -PassThru -ErrorAction Stop
