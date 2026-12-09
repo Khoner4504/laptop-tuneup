@@ -105,7 +105,7 @@ function Set-KeepAwake([bool]$On) { if ($On) { [void][TU.Power]::SetThreadExecut
 
 # CI / test mode: cap every long-running tool so the whole run finishes quickly on a test machine.
 $Global:TU_MaxTimeoutMin = 0
-if ($CI) { $Global:TU_MaxTimeoutMin = 4 }
+if ($CI) { $Global:TU_MaxTimeoutMin = 2 }
 
 # Progress for the window (Gui.ps1 polls this file): "<step>|<total>|<name>" or "DONE|<total>|<report path>"
 $Global:TU_Status = Join-Path $TU_Root 'status.txt'

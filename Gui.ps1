@@ -18,8 +18,22 @@ New-Item -ItemType Directory -Path $Root -Force | Out-Null
 $createdNew = $false
 $mutex = New-Object Threading.Mutex($true, 'Global\LaptopTuneUpGui', [ref]$createdNew)
 if (-not $createdNew) {
+    if ($AutoStart -or $CI) { exit 2 }
     [System.Windows.Forms.MessageBox]::Show('Laptop TuneUp is already open.', 'Laptop TuneUp') | Out-Null
     exit 0
+}
+# A worker may still be running after its window was closed; never start a second one.
+$busy = $false
+try {
+    $busy = [bool](Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction Stop |
+        Where-Object { $_.CommandLine -and $_.CommandLine -like '*LaptopTuneUp*app*TuneUp.ps1*' })
+} catch {}
+if ($busy) {
+    if (-not ($AutoStart -or $CI)) {
+        [System.Windows.Forms.MessageBox]::Show("A tune-up is already running in the background.`r`n`r`nPlease wait for it to finish. The laptop restarts by itself when it is done.", 'Laptop TuneUp') | Out-Null
+    }
+    try { $mutex.ReleaseMutex() } catch {}
+    exit 2
 }
 
 $green = [Drawing.Color]::FromArgb(30, 140, 70)
@@ -29,11 +43,12 @@ $fontBig   = New-Object Drawing.Font('Segoe UI', 13, [Drawing.FontStyle]::Bold)
 
 $form = New-Object Windows.Forms.Form
 $form.Text = 'Laptop TuneUp'
-$form.ClientSize = New-Object Drawing.Size(640, 430)
+$form.ClientSize = New-Object Drawing.Size(640, 460)
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedSingle'
 $form.MaximizeBox = $false
 $form.BackColor = [Drawing.Color]::White
+$form.AutoScaleDimensions = New-Object Drawing.SizeF(96, 96)
 $form.AutoScaleMode = 'Dpi'
 
 $title = New-Object Windows.Forms.Label
@@ -45,7 +60,7 @@ $form.Controls.Add($title)
 
 $body = New-Object Windows.Forms.Label
 $body.Font = $fontBody
-$body.SetBounds(30, 70, 580, 190)
+$body.SetBounds(30, 70, 580, 225)
 $body.Text = "This will repair, clean and speed up this laptop.`r`n`r`n" +
              "  1.  Plug in the charger.`r`n" +
              "  2.  Save your work and close other programs.`r`n" +
@@ -57,11 +72,11 @@ $form.Controls.Add($body)
 $warn = New-Object Windows.Forms.Label
 $warn.Font = $fontBody
 $warn.ForeColor = [Drawing.Color]::FromArgb(190, 60, 0)
-$warn.SetBounds(30, 262, 580, 28)
+$warn.SetBounds(30, 298, 580, 28)
 $form.Controls.Add($warn)
 
 $progress = New-Object Windows.Forms.ProgressBar
-$progress.SetBounds(30, 300, 580, 26)
+$progress.SetBounds(30, 332, 580, 26)
 $progress.Minimum = 0; $progress.Maximum = 100
 $progress.Visible = $false
 $form.Controls.Add($progress)
@@ -72,18 +87,18 @@ $startBtn.Font = $fontBig
 $startBtn.BackColor = $green
 $startBtn.ForeColor = [Drawing.Color]::White
 $startBtn.FlatStyle = 'Flat'
-$startBtn.SetBounds(30, 345, 300, 56)
+$startBtn.SetBounds(30, 378, 270, 60)
 $form.Controls.Add($startBtn)
 
 $secondBtn = New-Object Windows.Forms.Button
 $secondBtn.Text = 'Close'
 $secondBtn.Font = $fontBody
-$secondBtn.SetBounds(350, 345, 120, 56)
+$secondBtn.SetBounds(315, 378, 140, 60)
 $form.Controls.Add($secondBtn)
 
 $thirdBtn = New-Object Windows.Forms.Button
 $thirdBtn.Font = $fontBody
-$thirdBtn.SetBounds(490, 345, 120, 56)
+$thirdBtn.SetBounds(470, 378, 140, 60)
 $thirdBtn.Visible = $false
 $form.Controls.Add($thirdBtn)
 
@@ -139,7 +154,8 @@ $timer.Add_Tick({
     try { if (Test-Path $Status) { $line = [IO.File]::ReadAllText($Status) } } catch {}
     $elapsed = (Get-Date) - $script:started
     if ($line) {
-        $parts = $line.Split('|', 3)
+        $line = $line.Trim()
+        $parts = $line.Split([char[]]'|', 3)
         if ($parts[0] -eq 'DONE')  { Show-Done $parts[2]; return }
         if ($parts[0] -eq 'ERROR') { Show-Failed $parts[2]; return }
         $n = 0; $t = 1
@@ -150,12 +166,15 @@ $timer.Add_Tick({
                          ("Time so far: {0}h {1:00}m" -f [int][math]::Floor($elapsed.TotalHours), $elapsed.Minutes)
         }
     }
-    if ($script:proc -and $script:proc.HasExited) {
+    $exited = $false
+    try { if ($script:proc -and $script:proc.HasExited) { $exited = $true } } catch {}
+    if ($exited) {
         Start-Sleep -Milliseconds 800
         $last = $null; try { $last = [IO.File]::ReadAllText($Status) } catch {}
-        if ($last -and $last.StartsWith('DONE')) { Show-Done ($last.Split('|', 3)[2]) }
-        elseif ($last -and $last.StartsWith('ERROR')) { Show-Failed ($last.Split('|', 3)[2]) }
+        if ($last -and $last.StartsWith('DONE')) { Show-Done ($last.Split([char[]]'|', 3)[2]) }
+        elseif ($last -and $last.StartsWith('ERROR')) { Show-Failed ($last.Split([char[]]'|', 3)[2]) }
         else { Show-Failed 'The tune-up stopped before it finished.' }
+        return
     }
 })
 
@@ -167,6 +186,7 @@ function Start-TuneUp {
     $warn.Text = ''
     $progress.Visible = $true
     $progress.Value = 1
+    $body.Text = "Getting ready...`r`n`r`nPlease leave the laptop on and plugged in. This window shows each step as it happens."
     $startBtn.Enabled = $false
     $startBtn.Text = 'Working...'
     $secondBtn.Text = 'Show details'
@@ -221,6 +241,10 @@ if ($AutoStart) { $form.Add_Shown({ Start-TuneUp }) }
 
 [void]$form.ShowDialog()
 $timer.Stop()
-if ($AutoStart -and $script:proc) { $script:proc.WaitForExit(); if ($script:state -ne 'done') { exit 2 } }
+$rc = 0
+if ($AutoStart) {
+    if ($script:proc) { try { $script:proc.WaitForExit() } catch {} }
+    if ($script:state -ne 'done') { $rc = 2 }
+}
 try { $mutex.ReleaseMutex() } catch {}
-exit 0
+exit $rc
