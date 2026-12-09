@@ -14,7 +14,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Capture the window
         shell: powershell
+        continue-on-error: true
         run: |
+          $ErrorActionPreference = 'Continue'
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
           New-Item -ItemType Directory shots -Force | Out-Null
           function Shot($name) {
@@ -29,13 +31,19 @@ jobs:
           $root = [Windows.Automation.AutomationElement]::RootElement
           $cond = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty, 'Start Tune-Up')
           $btn = $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $cond)
-          if ($btn) { $btn.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() } else { Write-Host 'button not found' }
+          Add-Type -Namespace W -Name M -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y); [DllImport("user32.dll")] public static extern void mouse_event(int f,int x,int y,int d,int e);'
+          if ($btn) {
+            $r = $btn.Current.BoundingRectangle
+            [W.M]::SetCursorPos([int]($r.X + $r.Width/2), [int]($r.Y + $r.Height/2)); Start-Sleep -Milliseconds 300
+            [W.M]::mouse_event(2,0,0,0,0); [W.M]::mouse_event(4,0,0,0,0)
+          } else { Write-Host 'button not found' }
           Start-Sleep 20
           Shot '2-working'
           Start-Sleep 150
           Shot '3-working-later'
           Get-Process powershell -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID } | Stop-Process -Force -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: screenshots
           path: shots/
