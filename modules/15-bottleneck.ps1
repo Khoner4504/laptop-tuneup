@@ -494,7 +494,7 @@ function Invoke-BottleneckTest {
             $why = 'overheating (dust in the fan / dried-out thermal paste) or a power limit (on battery, weak charger, or a worn battery)'
             if ($M.OnBattery) { $why = 'running on battery (power limit), possibly made worse by heat' }
             _bn 85 'The processor slows itself down badly under load (throttling)' `
-                ("Under full load it only ran at about $pL% of its rated speed (it started at $pE%).$tTxt That means it is being held back by $why. Games like Minecraft stutter and drop frames when this happens.$ageTxt") `
+                ("Under full load it only ran at about $pL% of its rated speed (it started at $pE%).$tTxt That means it is being held back by $why. Games stutter and drop frames when this happens.$ageTxt") `
                 'Plug in the original charger. Then clean the fan and vents with compressed air and replace the thermal paste (YouTube has guides for most models). Use it on a hard flat surface, never on a bed or blanket; a cooling pad helps.' `
                 '~$10 for compressed air + thermal paste yourself, or a shop for ~$40-60; cooling pad ~$20-30'
         } elseif ($TU_Info.CpuThrottle -eq 'Mild') {
@@ -519,12 +519,12 @@ function Invoke-BottleneckTest {
         if ($memMeas) { $memMeas += '.' }
         if ($TU_Info.MemVerdict -eq 'Too little RAM') {
             _bn 82 "Only $ramGB GB of memory (RAM) - far too little for Windows 11" `
-                ("Windows 11 alone uses about 3-4 GB. With a browser or Minecraft open, the laptop runs out and keeps swapping to the drive, which makes everything freeze and stutter.$memMeas") `
+                ("Windows 11 alone uses about 3-4 GB. With a browser or a game open, the laptop runs out and keeps swapping to the drive, which makes everything freeze and stutter.$memMeas") `
                 ("Upgrade to 8 GB (16 GB is better). $slotTxt$typeTxt Check the exact type with crucial.com/store/advisor.") `
                 '$20-35 for an 8 GB stick, $35-60 for 16 GB'
         } elseif ($TU_Info.MemVerdict -eq 'Low RAM') {
             _bn 65 'Memory (RAM) is running out' `
-                ("It has $ramGB GB of RAM and it is nearly all used.$memMeas When it runs out, Windows moves things to the drive and everything slows down - especially with a browser and Minecraft open together.") `
+                ("It has $ramGB GB of RAM and it is nearly all used.$memMeas When it runs out, Windows moves things to the drive and everything slows down - especially with a browser and a game open together.") `
                 ("Add an 8 GB stick if there is a free slot (16 GB total is ideal). $slotTxt$typeTxt Check the exact type with crucial.com/store/advisor. Meanwhile, close browser tabs before gaming.") `
                 '$20-35 for an 8 GB stick'
         }
@@ -542,11 +542,8 @@ function Invoke-BottleneckTest {
         } elseif ($gpus.Count -gt 0 -and $dedicated.Count -eq 0) {
             $g = ($gpus -join ', ')
             $weak = ($g -match 'HD Graphics|UHD Graphics|Radeon\(TM\) R[2-5]|Radeon R[2-5]|AMD Radeon\(TM\) Graphics|Vega [3-8]\b')
-            $sc = 25; if ($weak) { $sc = 35 }
-            _bn $sc 'Games are limited by the built-in graphics' `
-                ("This laptop only has built-in graphics ($g), no separate gaming graphics card. Games will be limited by graphics no matter how clean Windows is; Minecraft Java can run, but at low settings.") `
-                'In games, lower the settings: Minecraft - render distance 6-8, graphics Fast, smooth lighting off, clouds off (Sodium mod via Fabric helps a lot). There is no hardware fix besides a different laptop.' `
-                'Free (a used gaming laptop starts around $300-450)'
+            # A built-in graphics chip is a limit, not something that changed - so it is a note, not a cause of the slowdown.
+            Add-Finding ("Note: this laptop only has built-in graphics ($g), no separate graphics card. That has always limited how well demanding games run, but it does not explain the laptop getting slower than it used to be. In games, lower the resolution and graphics settings.")
         }
 
         # Weak / ancient CPU
