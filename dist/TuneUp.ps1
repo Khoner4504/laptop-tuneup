@@ -4647,7 +4647,7 @@ function Invoke-PersistenceAudit {
         $winDrv = @($drvFlags | Where-Object { $_.Flags -match 'slowdown window' -and $_.Flags -match 'NOT validly signed|test-signed|VULNERABLE' })
         if ($winDrv.Count -gt 0 -or $bootFlags.Count -gt 0) {
             $dEv = (@($winDrv | Select-Object -First 3 | ForEach-Object { "{0} ({1}): {2}" -f $_.Name, $_.Path, $_.Flags }) + $bootFlags) -join ' || '
-            $bnNew += @{ Score = 90; Title = 'Untrusted kernel driver / driver signing turned off around the time it got slow'; Explain = ('Drivers run inside the core of Windows; an unsigned or vulnerable one can stall the whole system or hide malware. Evidence: ' + (Get-TUPAShort $dEv 500)); Fix = 'Uninstall the program that installed this driver (Settings > Apps), turn test-signing off with: bcdedit /set testsigning off (admin), then reboot.'; Cost = 'Free' }
+            $bnNew += @{ Score = 90; Title = 'Untrusted kernel driver, or Windows driver signature checks turned off'; Explain = ('Drivers run inside the core of Windows; an unsigned or vulnerable one can stall the whole system or hide malware. Evidence: ' + (Get-TUPAShort $dEv 500)); Fix = 'Uninstall the program that installed this driver (Settings > Apps), turn test-signing off with: bcdedit /set testsigning off (admin), then reboot.'; Cost = 'Free' }
         }
         if ($bnNew.Count -gt 0) {
             $mine = @()

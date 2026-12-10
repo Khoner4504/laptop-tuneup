@@ -68,6 +68,19 @@ jobs:
           if (-not $status.StartsWith('DONE')) { Write-Host 'Quick run did not finish'; exit 1 }
           Copy-Item (Join-Path $root 'log.txt') (Join-Path $root 'log-quick.txt') -Force
           Remove-Item (Join-Path $root 'log.txt') -Force
+      - name: Dump energy report markup (for parser development)
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $f = Join-Path $env:ProgramData 'LaptopTuneUp\traces\energy-report.html'
+          if (Test-Path $f) {
+            $t = Get-Content $f -Raw
+            Write-Host "length $($t.Length)"
+            $i = $t.IndexOf('<body'); if ($i -lt 0) { $i = 0 }
+            Write-Host $t.Substring($i, [Math]::Min(6000, $t.Length - $i))
+            Write-Host '----- class attributes -----'
+            ([regex]'class="[^"]+"').Matches($t) | ForEach-Object { $_.Value } | Group-Object | ForEach-Object { "$($_.Count) $($_.Name)" }
+          } else { Write-Host 'no energy report' }
       - name: Full run of the .exe (CI mode - short timeouts, no reboot)
         shell: powershell
         run: |
