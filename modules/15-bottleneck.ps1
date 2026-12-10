@@ -229,8 +229,8 @@ function Invoke-BottleneckTest {
         $n = 3; if ($short) { $n = 2 }
         for ($i = 0; $i -lt $n; $i++) {
             try {
-                $m = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop
-                $avail += [double]$m.AvailableMBytes; $pages += [double]$m.PagesPersec; $commit += [double]$m.CommittedBytes
+                $memSample = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop
+                $avail += [double]$memSample.AvailableMBytes; $pages += [double]$memSample.PagesPersec; $commit += [double]$memSample.CommittedBytes
             } catch {}
             if ($i -lt ($n - 1)) { Start-Sleep -Seconds 1 }
         }
