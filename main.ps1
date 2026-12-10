@@ -35,6 +35,8 @@ $steps = @(
     @('Measuring what is slowing it down',           { Invoke-BottleneckTest }),
     @('Watching what is using the laptop',           { Invoke-LiveProfiler }),
     @('Finding what changed when it got slow',       { Invoke-RootCauseTimeline }),
+    @('Reading 30 days of app history and tracing',  { Invoke-SystemTraces }),
+    @('Auditing everything that starts automatically', { Invoke-PersistenceAudit }),
     @('Writing down the main cause',                 { Save-TUVerdict }),
     @('Repairing Windows system files',              { Invoke-WindowsRepair }),
     @('Scanning for viruses and adware',             { Invoke-SecurityCleanup }),
@@ -55,7 +57,7 @@ $steps = @(
     @('Writing the report',                          { Write-FinalReport })
 )
 if ($QuickFix) {
-    $quick = 'Invoke-Diagnostics','Invoke-RestorePoint','Invoke-BottleneckTest','Invoke-LiveProfiler','Invoke-RootCauseTimeline','Save-TUVerdict','Write-FinalReport'
+    $quick = 'Invoke-Diagnostics','Invoke-RestorePoint','Invoke-BottleneckTest','Invoke-LiveProfiler','Invoke-RootCauseTimeline','Invoke-SystemTraces','Invoke-PersistenceAudit','Save-TUVerdict','Write-FinalReport'
     $steps = @($steps | Where-Object { $quick -contains (($_[1].ToString().Trim() -split '\s')[0]) })
 }
 $total = $steps.Count

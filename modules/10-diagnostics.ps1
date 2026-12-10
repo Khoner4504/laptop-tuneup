@@ -367,7 +367,7 @@ function Write-FinalReport {
     _add 'any time - it is also saved in C:\ProgramData\LaptopTuneUp.'
     _add ''
     # Root-cause investigation results (measured evidence) go first
-    foreach ($fn in 'Get-BottleneckReportText', 'Get-LiveProfileReportText', 'Get-RootCauseReportText') {
+    foreach ($fn in 'Get-BottleneckReportText', 'Get-LiveProfileReportText', 'Get-RootCauseReportText', 'Get-SystemTracesReportText', 'Get-PersistenceReportText') {
         if (Get-Command $fn -ErrorAction SilentlyContinue) {
             try { $t = & $fn; if ($t) { _add ([string]$t); _add '' } } catch {}
         }
