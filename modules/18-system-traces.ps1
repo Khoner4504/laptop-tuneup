@@ -617,30 +617,55 @@ function Invoke-SystemTraces {
             $L.Add('  Could not run because ' + $why + '. (Another trace may already be running, or the kernel logger is busy.)')
         } else {
             $doc = [IO.File]::ReadAllText($html)
-            $rxT = [regex]'(?is)<span class="(err|warn|inf)">(.*?)</span>'
-            $hits = @($rxT.Matches($doc))
+            # Current format (Windows 10/11): <div class="log-entry"> blocks; severity in a class containing
+            # error-log-entry / warning-log-entry / info-log-entry; title in log-entry-header; description in
+            # log-entry-description; details as <td><span class="detail-name">Key</span></td><td>Value</td>.
             $entries = @()
-            for ($hi = 0; $hi -lt $hits.Count; $hi++) {
-                $mt = $hits[$hi]
-                $title = Get-TUStHtmlText $mt.Groups[2].Value
-                if ($title -notmatch ':') { continue }
-                $endIx = $doc.Length; if ($hi + 1 -lt $hits.Count) { $endIx = $hits[$hi + 1].Index }
-                $chunk = $doc.Substring($mt.Index, $endIx - $mt.Index)
+            $blocks = [regex]::Split($doc, '(?i)<div class="log-entry">')
+            for ($bi = 1; $bi -lt $blocks.Count; $bi++) {
+                $chunk = $blocks[$bi]
+                $sev = 'inf'
+                if ($chunk -match '(?i)error-log-entry') { $sev = 'err' }
+                elseif ($chunk -match '(?i)warning-log-entry') { $sev = 'warn' }
+                $hm = ([regex]'(?is)class="log-entry-header"[^>]*>(.*?)</div>').Match($chunk)
+                if (-not $hm.Success) { continue }
+                $title = Get-TUStHtmlText $hm.Groups[1].Value
+                $desc = ''
+                $dm = ([regex]'(?is)class="log-entry-description"[^>]*>(.*?)</div>').Match($chunk); if ($dm.Success) { $desc = Get-TUStHtmlText $dm.Groups[1].Value }
                 $kv = [ordered]@{}
-                foreach ($pm in ([regex]'(?is)<td class="label">(.*?)</td>\s*<td[^>]*>(.*?)</td>').Matches($chunk)) {
+                foreach ($pm in ([regex]'(?is)<td[^>]*>\s*(?:<span class="detail-name">)?(.*?)(?:</span>)?\s*</td>\s*<td[^>]*>(.*?)</td>').Matches($chunk)) {
                     $k = Get-TUStHtmlText $pm.Groups[1].Value; $v = Get-TUStHtmlText $pm.Groups[2].Value
-                    if ($k -and -not $kv.Contains($k)) { $kv[$k] = $v }
-                }
-                if ($kv.Count -eq 0) {
-                    foreach ($pm in ([regex]'(?is)<tr[^>]*>\s*<td[^>]*>(.*?)</td>\s*<td[^>]*>(.*?)</td>').Matches($chunk)) {
-                        $k = Get-TUStHtmlText $pm.Groups[1].Value; $v = Get-TUStHtmlText $pm.Groups[2].Value
-                        if ($k -and $k.Length -lt 80 -and -not $kv.Contains($k)) { $kv[$k] = $v }
+                    if ($k -and $k.Length -lt 80) {
+                        if ($kv.Contains($k)) { $n2 = 2; while ($kv.Contains("$k #$n2")) { $n2++ }; $kv["$k #$n2"] = $v } else { $kv[$k] = $v }
                     }
                 }
-                $desc = ''
-                $dm = ([regex]'(?is)<td class="description">(.*?)</td>').Match($chunk); if ($dm.Success) { $desc = Get-TUStHtmlText $dm.Groups[1].Value }
-                $entries += [pscustomobject]@{ Sev = $mt.Groups[1].Value.ToLower(); Title = $title; KV = $kv; Desc = $desc; Chunk = $chunk }
+                $entries += [pscustomobject]@{ Sev = $sev; Title = $title; KV = $kv; Desc = $desc; Chunk = $chunk }
             }
+            # Older format fallback: <span class="err|warn|inf">Title</span> ... <td class="label">Key</td><td>Value</td>
+            if ($entries.Count -eq 0) {
+                $hits = @(([regex]'(?is)<span class="(err|warn|inf)">(.*?)</span>').Matches($doc))
+                for ($hi = 0; $hi -lt $hits.Count; $hi++) {
+                    $mt = $hits[$hi]
+                    $title = Get-TUStHtmlText $mt.Groups[2].Value
+                    if ($title -notmatch ':') { continue }
+                    $endIx = $doc.Length; if ($hi + 1 -lt $hits.Count) { $endIx = $hits[$hi + 1].Index }
+                    $chunk = $doc.Substring($mt.Index, $endIx - $mt.Index)
+                    $kv = [ordered]@{}
+                    foreach ($pm in ([regex]'(?is)<td class="label">(.*?)</td>\s*<td[^>]*>(.*?)</td>').Matches($chunk)) {
+                        $k = Get-TUStHtmlText $pm.Groups[1].Value; $v = Get-TUStHtmlText $pm.Groups[2].Value
+                        if ($k -and -not $kv.Contains($k)) { $kv[$k] = $v }
+                    }
+                    $desc = ''
+                    $dm = ([regex]'(?is)<td class="description">(.*?)</td>').Match($chunk); if ($dm.Success) { $desc = Get-TUStHtmlText $dm.Groups[1].Value }
+                    $entries += [pscustomobject]@{ Sev = $mt.Groups[1].Value.ToLower(); Title = $title; KV = $kv; Desc = $desc; Chunk = $chunk }
+                }
+            }
+            # Our own tool keeps the PC awake and uses the high-performance plan on purpose - drop those self-inflicted items.
+            $entries = @($entries | Where-Object {
+                $selfReq = ($_.Title -match '(?i)^System Availability Requests' -and (($_.KV.Values -join ' ') -match '(?i)WindowsPowerShell\\v1\.0\\powershell\.exe'))
+                $selfPlan = ($_.Title -match '(?i)^Power Policy:(Power Plan Personality is High Performance|Display timeout disabled|Sleep timeout is disabled|Disk idle is disabled|PCI Express ASPM is disabled|Minimum processor performance state is 100%)')
+                -not ($selfReq -or $selfPlan)
+            })
             $nErr = @($entries | Where-Object { $_.Sev -eq 'err' }).Count
             $nWarn = @($entries | Where-Object { $_.Sev -eq 'warn' }).Count
             $L.Add(("  Traced {0} s: {1} errors, {2} warnings, {3} information items. Full report: {4}" -f $dur, $nErr, $nWarn, @($entries | Where-Object { $_.Sev -eq 'inf' }).Count, $html))
