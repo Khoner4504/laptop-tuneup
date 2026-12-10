@@ -366,6 +366,12 @@ function Write-FinalReport {
     _add 'This file explains what was done to speed up this laptop. You can close it'
     _add 'any time - it is also saved in C:\ProgramData\LaptopTuneUp.'
     _add ''
+    # Root-cause investigation results (measured evidence) go first
+    foreach ($fn in 'Get-BottleneckReportText', 'Get-LiveProfileReportText', 'Get-RootCauseReportText') {
+        if (Get-Command $fn -ErrorAction SilentlyContinue) {
+            try { $t = & $fn; if ($t) { _add ([string]$t); _add '' } } catch {}
+        }
+    }
 
     _add 'WHAT YOU SHOULD KNOW'
     _add ('-' * 20)

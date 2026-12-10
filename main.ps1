@@ -12,9 +12,30 @@ $Host.UI.RawUI.WindowTitle = 'Laptop TuneUp - working, please do not close'
 Set-KeepAwake $true
 $runTimer = [Diagnostics.Stopwatch]::StartNew()
 
+# Plain-language verdict for the window's final screen: line 1 = headline, then one cause per line.
+function Save-TUVerdict {
+    $lines = New-Object System.Collections.Generic.List[string]
+    $b = @($TU_Info.Bottlenecks | Where-Object { $_ })
+    if ($b.Count -gt 0) {
+        $lines.Add([string]$b[0].Title)
+        foreach ($x in ($b | Select-Object -First 4)) {
+            $l = [string]$x.Title
+            if ($x.Fix)  { $l += ' - ' + [string]$x.Fix }
+            if ($x.Cost) { $l += ' (' + [string]$x.Cost + ')' }
+            $lines.Add($l)
+        }
+    } else { $lines.Add('No single main cause was found. The full clean-up and repair is the right fix.') }
+    try { [IO.File]::WriteAllLines((Join-Path $TU_Root 'verdict.txt'), $lines.ToArray()) } catch {}
+    Write-TU ("Main cause: " + $lines[0]) 'Cyan'
+}
+
 $steps = @(
     @('Checking the laptop',                         { Invoke-Diagnostics }),
     @('Making a restore point (safety backup)',      { Invoke-RestorePoint }),
+    @('Measuring what is slowing it down',           { Invoke-BottleneckTest }),
+    @('Watching what is using the laptop',           { Invoke-LiveProfiler }),
+    @('Finding what changed when it got slow',       { Invoke-RootCauseTimeline }),
+    @('Writing down the main cause',                 { Save-TUVerdict }),
     @('Repairing Windows system files',              { Invoke-WindowsRepair }),
     @('Scanning for viruses and adware',             { Invoke-SecurityCleanup }),
     @('Preparing Windows Update',                    { Invoke-PreUpdateClean }),
@@ -33,6 +54,10 @@ $steps = @(
     @('Optimizing the drive',                        { Invoke-DriveOptimize }),
     @('Writing the report',                          { Write-FinalReport })
 )
+if ($QuickFix) {
+    $quick = 'Invoke-Diagnostics','Invoke-RestorePoint','Invoke-BottleneckTest','Invoke-LiveProfiler','Invoke-RootCauseTimeline','Save-TUVerdict','Write-FinalReport'
+    $steps = @($steps | Where-Object { $quick -contains (($_[1].ToString().Trim() -split '\s')[0]) })
+}
 $total = $steps.Count
 for ($i = 0; $i -lt $total; $i++) {
     $name = $steps[$i][0]
@@ -48,7 +73,7 @@ if ($TU_Errors.Count -gt 0) { Write-TU ("{0} step(s) had problems; see the repor
 try { Stop-Transcript | Out-Null } catch {}
 Set-TUStatus ("DONE|{0}|{1}" -f $total, $TU_Report)
 
-if (-not $NoReboot -and -not $CI) {
+if (-not $NoReboot -and -not $CI -and -not $QuickFix) {
     & shutdown.exe /r /t 300 /c "Laptop TuneUp is finished. The laptop will restart in 5 minutes to finish the repairs. Save anything you have open." | Out-Null
 }
 exit 0

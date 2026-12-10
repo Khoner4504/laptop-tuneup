@@ -1,7 +1,7 @@
 # ============================================================================
 #  Laptop TuneUp - core helpers (loaded first; modules are appended after this)
 # ============================================================================
-param([switch]$NoReboot, [switch]$CI, [string]$Skip = '')
+param([switch]$NoReboot, [switch]$CI, [string]$Skip = '', [switch]$QuickFix)
 $ErrorActionPreference = 'Continue'
 $ProgressPreference    = 'SilentlyContinue'
 
@@ -492,6 +492,12 @@ function Write-FinalReport {
     _add 'This file explains what was done to speed up this laptop. You can close it'
     _add 'any time - it is also saved in C:\ProgramData\LaptopTuneUp.'
     _add ''
+    # Root-cause investigation results (measured evidence) go first
+    foreach ($fn in 'Get-BottleneckReportText', 'Get-LiveProfileReportText', 'Get-RootCauseReportText') {
+        if (Get-Command $fn -ErrorAction SilentlyContinue) {
+            try { $t = & $fn; if ($t) { _add ([string]$t); _add '' } } catch {}
+        }
+    }
 
     _add 'WHAT YOU SHOULD KNOW'
     _add ('-' * 20)
@@ -573,6 +579,2168 @@ function Write-FinalReport {
     Write-TU ("Free space: {0} GB -> {1} GB (freed {2} GB)." -f $TU_Info.FreeBeforeGB, $freeAfter, $freed) 'Green'
     Write-TU ("Report saved to: {0}" -f $TU_Report) 'Green'
     Write-Host $line -ForegroundColor Cyan
+}
+# ============================================================================
+#  15-bottleneck: MEASURE what is really holding this laptop back
+#  (CPU throttling under load, drive speed, memory pressure, graphics, power)
+#  and turn it into a plain-English verdict with what to buy / do.
+#  Runs right after Invoke-Diagnostics. About 2-3 minutes in total.
+# ============================================================================
+
+# ---------- small helpers (prefixed TUBn to avoid clashes) ----------
+
+function ConvertTo-TUBnAscii([string]$Text) {
+    if ($null -eq $Text) { return '' }
+    return ($Text -replace '[^\x09\x0A\x0D\x20-\x7E]', '?')
+}
+
+function ConvertTo-TUBnDouble([string]$Text) {
+    $v = 0.0
+    $t = ([string]$Text).Trim() -replace ',', '.'
+    if ([double]::TryParse($t, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$v)) { return $v }
+    return $null
+}
+
+function Get-TUBnAverage($Values) {
+    $a = @($Values | Where-Object { $_ -ne $null })
+    if ($a.Count -eq 0) { return $null }
+    return [math]::Round((($a | Measure-Object -Average).Average), 0)
+}
+
+# Short-test mode (CI / capped timeouts): keep everything brief.
+function Test-TUBnShort { return [bool]($Global:TU_MaxTimeoutMin -and $Global:TU_MaxTimeoutMin -gt 0) }
+
+# Highest temperature (C) Windows will tell us, or $null. Tries two sources.
+function Get-TUBnTempC {
+    $max = $null
+    try {
+        foreach ($t in @(Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction Stop)) {
+            $c = [math]::Round(($t.CurrentTemperature / 10.0) - 273.15, 0)
+            if ($c -gt 0 -and $c -lt 130 -and ($max -eq $null -or $c -gt $max)) { $max = $c }
+        }
+    } catch {}
+    if ($max -eq $null) {
+        try {
+            foreach ($t in @(Get-CimInstance Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction Stop)) {
+                $k = 0.0
+                if ($t.HighPrecisionTemperature) { $k = $t.HighPrecisionTemperature / 10.0 } elseif ($t.Temperature) { $k = [double]$t.Temperature }
+                if ($k -le 0) { continue }
+                $c = [math]::Round($k - 273.15, 0)
+                if ($c -gt 0 -and $c -lt 130 -and ($max -eq $null -or $c -gt $max)) { $max = $c }
+            }
+        } catch {}
+    }
+    return $max
+}
+
+# One CPU sample: @{ Perf; Util; Time } (any can be $null). $Mode is [ref] 'Counter' or 'Cim'.
+function Get-TUBnCpuSample([ref]$Mode, [int]$IntervalSec = 2) {
+    $r = @{ Perf = $null; Util = $null; Time = $null }
+    if ($Mode.Value -eq 'Counter') {
+        try {
+            # '% Processor Utility' does not exist on older builds; if the combined query fails, retry without it once.
+            if (-not $Global:TU_BnCpuPaths) {
+                $Global:TU_BnCpuPaths = @('\Processor Information(_Total)\% Processor Performance',
+                                          '\Processor Information(_Total)\% Processor Utility',
+                                          '\Processor(_Total)\% Processor Time')
+            }
+            $s = Get-Counter -Counter $Global:TU_BnCpuPaths -SampleInterval $IntervalSec -MaxSamples 1 -ErrorAction SilentlyContinue
+            if ((-not $s -or -not $s.CounterSamples) -and $Global:TU_BnCpuPaths.Count -eq 3) {
+                $Global:TU_BnCpuPaths = @($Global:TU_BnCpuPaths[0], $Global:TU_BnCpuPaths[2])
+                $s = Get-Counter -Counter $Global:TU_BnCpuPaths -SampleInterval $IntervalSec -MaxSamples 1 -ErrorAction SilentlyContinue
+            }
+            if ($s -and $s.CounterSamples) {
+                foreach ($cs in $s.CounterSamples) {
+                    $p = [string]$cs.Path
+                    if ($p -like '*% processor performance') { $r.Perf = [double]$cs.CookedValue }
+                    elseif ($p -like '*% processor utility') { $r.Util = [double]$cs.CookedValue }
+                    elseif ($p -like '*% processor time')    { $r.Time = [double]$cs.CookedValue }
+                }
+            }
+        } catch {}
+        if ($r.Perf -eq $null) { $Mode.Value = 'Cim'; Write-TU 'Speed counters not available in this Windows language - using the WMI fallback.' 'DarkGray' }
+        else { return $r }
+    }
+    try {
+        Start-Sleep -Seconds $IntervalSec
+        $c = Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation -Filter "Name='_Total'" -ErrorAction Stop | Select-Object -First 1
+        if ($c) {
+            $r.Perf = [double]$c.PercentProcessorPerformance
+            if ($c.PSObject.Properties.Name -contains 'PercentProcessorUtility') { $r.Util = [double]$c.PercentProcessorUtility }
+            $r.Time = [double]$c.PercentProcessorTime
+        }
+    } catch {}
+    return $r
+}
+
+# Run winsat disk with a timeout; returns its text output (string) or ''.
+function Invoke-TUBnWinsatDisk([string]$Drive, [int]$TimeoutMin = 4) {
+    if ((Test-TUBnShort) -and $TimeoutMin -gt $Global:TU_MaxTimeoutMin) { $TimeoutMin = $Global:TU_MaxTimeoutMin }
+    $exe = Join-Path $env:windir 'Sysnative\winsat.exe'
+    if (-not (Test-Path -LiteralPath $exe)) { $exe = Join-Path $env:windir 'System32\winsat.exe' }
+    if (-not (Test-Path -LiteralPath $exe)) { Write-TU 'winsat (Windows built-in benchmark) is not available.' 'DarkGray'; return '' }
+    $out = Join-Path $env:TEMP ('tu_winsat_' + [guid]::NewGuid().ToString('N') + '.txt')
+    $err = $out + '.err'
+    try {
+        Write-TU "Measuring drive speed with the Windows benchmark (up to $TimeoutMin min)..." 'DarkGray'
+        $p = Start-Process -FilePath $exe -ArgumentList ("disk -drive {0}" -f $Drive.ToLower()) -NoNewWindow -PassThru `
+                -RedirectStandardOutput $out -RedirectStandardError $err -ErrorAction Stop
+        $null = $p.Handle
+        if (-not $p.WaitForExit($TimeoutMin * 60000)) {
+            try { $p.Kill() } catch {}
+            Write-TU 'The drive benchmark took too long and was stopped.' 'Yellow'
+        }
+        $txt = ''
+        if (Test-Path -LiteralPath $out) { $txt += [IO.File]::ReadAllText($out) }
+        if (Test-Path -LiteralPath $err) { $txt += "`n" + [IO.File]::ReadAllText($err) }
+        return $txt
+    } catch { Write-TU "Could not run winsat: $($_.Exception.Message)" 'DarkYellow'; return '' }
+    finally { Remove-Item -LiteralPath $out, $err -Force -ErrorAction SilentlyContinue }
+}
+
+# Fallback drive test with a 256 MB temp file. Returns @{ SeqReadMBs; SeqWriteMBs; RandReadMBs } (values may be $null).
+function Invoke-TUBnFileDiskTest {
+    $res = @{ SeqReadMBs = $null; SeqWriteMBs = $null; RandReadMBs = $null }
+    $sizeMB = 256
+    if (Test-TUBnShort) { $sizeMB = 64 }
+    try { if ((Get-FreeGB) -lt 2) { Write-TU 'Not enough free space for the drive speed test - skipped.' 'DarkGray'; return $res } } catch {}
+    $file = Join-Path $env:TEMP ('tu_disktest_' + [guid]::NewGuid().ToString('N') + '.bin')
+    $noBuffering = [IO.FileOptions]0x20000000   # FILE_FLAG_NO_BUFFERING: bypass the Windows file cache (if allowed)
+    $fs = $null
+    try {
+        $chunk = New-Object byte[] (1MB)
+        (New-Object Random).NextBytes($chunk)
+        # --- sequential write (write-through) ---
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $fs = New-Object IO.FileStream($file, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None, 1MB, [IO.FileOptions]::WriteThrough)
+        for ($i = 0; $i -lt $sizeMB; $i++) {
+            $fs.Write($chunk, 0, $chunk.Length)
+            if ($sw.Elapsed.TotalSeconds -gt 60) { break }
+        }
+        $fs.Flush($true); $written = $fs.Length; $fs.Dispose(); $fs = $null
+        $sw.Stop()
+        if ($sw.Elapsed.TotalSeconds -gt 0) { $res.SeqWriteMBs = [math]::Round(($written / 1MB) / $sw.Elapsed.TotalSeconds, 1) }
+
+        # --- open for reading: try uncached first, fall back to normal ---
+        $opts = @(($noBuffering -bor [IO.FileOptions]::SequentialScan), [IO.FileOptions]::SequentialScan)
+        foreach ($o in $opts) {
+            try {
+                $fs = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, 4096, $o)
+                $sw = [Diagnostics.Stopwatch]::StartNew(); $total = 0
+                while ($true) {
+                    $n = $fs.Read($chunk, 0, $chunk.Length)
+                    if ($n -le 0) { break }
+                    $total += $n
+                    if ($sw.Elapsed.TotalSeconds -gt 45) { break }
+                }
+                $sw.Stop(); $fs.Dispose(); $fs = $null
+                if ($sw.Elapsed.TotalSeconds -gt 0 -and $total -gt 0) { $res.SeqReadMBs = [math]::Round(($total / 1MB) / $sw.Elapsed.TotalSeconds, 1) }
+                break
+            } catch { if ($fs) { try { $fs.Dispose() } catch {}; $fs = $null } }
+        }
+
+        # --- 2000 random 4K reads ---
+        $opts = @(($noBuffering -bor [IO.FileOptions]::RandomAccess), [IO.FileOptions]::RandomAccess)
+        $blocks = [int]($written / 4096)
+        if ($blocks -gt 0) {
+            foreach ($o in $opts) {
+                try {
+                    $fs = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, 4096, $o)
+                    $buf = New-Object byte[] 4096
+                    $rnd = New-Object Random
+                    $sw = [Diagnostics.Stopwatch]::StartNew(); $reads = 0
+                    for ($i = 0; $i -lt 2000; $i++) {
+                        $null = $fs.Seek([int64]$rnd.Next(0, $blocks) * 4096, [IO.SeekOrigin]::Begin)
+                        $null = $fs.Read($buf, 0, 4096)
+                        $reads++
+                        if ($sw.Elapsed.TotalSeconds -gt 45) { break }
+                    }
+                    $sw.Stop(); $fs.Dispose(); $fs = $null
+                    if ($sw.Elapsed.TotalSeconds -gt 0 -and $reads -gt 0) { $res.RandReadMBs = [math]::Round(($reads * 4096 / 1MB) / $sw.Elapsed.TotalSeconds, 2) }
+                    break
+                } catch { if ($fs) { try { $fs.Dispose() } catch {}; $fs = $null } }
+            }
+        }
+    } catch { Write-TU "Drive speed test failed: $($_.Exception.Message)" 'DarkYellow' }
+    finally {
+        if ($fs) { try { $fs.Dispose() } catch {} }
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    }
+    return $res
+}
+
+# Wrap text to a width with an indent (for the report).
+function Format-TUBnWrap([string]$Text, [int]$Width = 92, [string]$Indent = '    ') {
+    $out = New-Object System.Collections.Generic.List[string]
+    $line = ''
+    foreach ($w in ($Text -split '\s+')) {
+        if (-not $w) { continue }
+        if ($line.Length -gt 0 -and ($line.Length + 1 + $w.Length) -gt ($Width - $Indent.Length)) { $out.Add($Indent + $line); $line = $w }
+        elseif ($line.Length -gt 0) { $line += ' ' + $w }
+        else { $line = $w }
+    }
+    if ($line) { $out.Add($Indent + $line) }
+    return ($out -join "`r`n")
+}
+
+# ---------- the measurement ----------
+
+function Invoke-BottleneckTest {
+    $short = Test-TUBnShort
+    $M = @{}                         # raw measurements for the report
+    $TU_Info.BottleneckMeasurements = $M
+    $TU_Info.CpuThrottle = 'Unknown'
+    $TU_Info.DiskVerdict = 'Unknown'
+    $TU_Info.MemVerdict  = 'Unknown'
+    $TU_Info.TopProcesses = @()
+    $logical = 0; $baseMHz = 0; $cpuName = [string]$TU_Info.CPU; $cores = 0
+
+    Write-TU 'Measuring what is really slowing this laptop down (about 2-3 minutes)...' 'Cyan'
+
+    # ---- a. Power source ----
+    try {
+        $onBatt = $false
+        if ($TU_Info.ContainsKey('OnBattery')) { $onBatt = [bool]$TU_Info.OnBattery } else { $onBatt = Test-TUOnBattery }
+        $M.OnBattery = $onBatt
+        if ($onBatt) { Write-TU 'Running on battery: laptops slow themselves down a lot on battery.' 'Yellow' }
+    } catch {}
+
+    # ---- d. Memory pressure (measured first, while the PC is otherwise idle) ----
+    try {
+        $avail = @(); $pages = @(); $commit = @()
+        $n = 3; if ($short) { $n = 2 }
+        for ($i = 0; $i -lt $n; $i++) {
+            try {
+                $m = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop
+                $avail += [double]$m.AvailableMBytes; $pages += [double]$m.PagesPersec; $commit += [double]$m.CommittedBytes
+            } catch {}
+            if ($i -lt ($n - 1)) { Start-Sleep -Seconds 1 }
+        }
+        if ($avail.Count -gt 0) {
+            $M.AvailMB    = [math]::Round(($avail | Measure-Object -Average).Average, 0)
+            $M.PagesSec   = [math]::Round(($pages | Measure-Object -Average).Average, 0)
+            $M.CommitGB   = [math]::Round((($commit | Measure-Object -Average).Average) / 1GB, 1)
+        }
+        try {
+            $top = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'Idle' } |
+                Group-Object Name | ForEach-Object {
+                    $ws = ($_.Group | Measure-Object WorkingSet64 -Sum).Sum
+                    New-Object PSObject -Property @{ Name = $_.Name; MB = [math]::Round($ws / 1MB, 0); Count = $_.Count }
+                } | Sort-Object MB -Descending | Select-Object -First 5
+            $TU_Info.TopProcesses = @($top | ForEach-Object {
+                $s = "{0}: {1} MB" -f $_.Name, $_.MB
+                if ($_.Count -gt 1) { $s += " ($($_.Count) processes)" }
+                ConvertTo-TUBnAscii $s
+            })
+        } catch {}
+        # RAM slots / type for buying advice
+        try {
+            $sticks = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction Stop)
+            $M.RamSticks = $sticks.Count
+            $M.RamSlots  = [int](Get-CimInstance Win32_PhysicalMemoryArray -ErrorAction Stop | Measure-Object MemoryDevices -Sum).Sum
+            $st = $sticks | Select-Object -First 1
+            if ($st) {
+                $type = ''
+                switch ([int]$st.SMBIOSMemoryType) { 24 { $type = 'DDR3' } 26 { $type = 'DDR4' } 34 { $type = 'DDR5' } 35 { $type = 'LPDDR5' } 30 { $type = 'LPDDR4' } 29 { $type = 'LPDDR3' } }
+                $ff = ''; if ([int]$st.FormFactor -eq 12) { $ff = 'SODIMM (laptop stick)' }
+                $M.RamType = (($type + ' ' + $ff).Trim())
+                if ($st.Speed) { $M.RamSpeed = [int]$st.Speed }
+                $M.RamSoldered = ($type -like 'LPDDR*')
+            }
+        } catch {}
+
+        $ram = [double]$TU_Info.RamGB
+        $commitPct = $null
+        if ($ram -gt 0 -and $M.CommitGB) { $commitPct = [math]::Round(100.0 * $M.CommitGB / $ram, 0); $M.CommitPct = $commitPct }
+        if ($ram -gt 0 -and $ram -le 4.1) { $TU_Info.MemVerdict = 'Too little RAM' }
+        elseif ($ram -gt 0 -and $ram -le 8.1 -and (($M.AvailMB -ne $null -and $M.AvailMB -lt 1536) -or ($commitPct -ne $null -and $commitPct -gt 90))) { $TU_Info.MemVerdict = 'Low RAM' }
+        elseif ($ram -gt 0) { $TU_Info.MemVerdict = 'OK' }
+        if ($M.AvailMB -ne $null) { Write-TU ("Memory: {0} GB, {1} MB free, {2} GB committed, {3} page reads/s -> {4}" -f $ram, $M.AvailMB, $M.CommitGB, $M.PagesSec, $TU_Info.MemVerdict) 'White' }
+        else { Write-TU ("Memory: {0} GB -> {1}" -f $ram, $TU_Info.MemVerdict) 'White' }
+    } catch { Write-TU "Memory check skipped: $($_.Exception.Message)" 'DarkYellow' }
+
+    # ---- c(1). Disk busy at idle + what is hammering it ----
+    try {
+        $idle = @(); $lat = @()
+        $secs = 10; if ($short) { $secs = 4 }
+        $ok = $false
+        try {
+            $s = Get-Counter -Counter @('\PhysicalDisk(_Total)\% Idle Time', '\PhysicalDisk(_Total)\Avg. Disk sec/Read') -SampleInterval 1 -MaxSamples $secs -ErrorAction SilentlyContinue
+            foreach ($smp in @($s)) {
+                foreach ($cs in @($smp.CounterSamples)) {
+                    if ([string]$cs.Path -like '*% idle time') { $idle += [math]::Min(100, [double]$cs.CookedValue) }
+                    elseif ([string]$cs.Path -like '*avg. disk sec/read') { $lat += [double]$cs.CookedValue * 1000 }
+                }
+            }
+            if ($idle.Count -gt 0) { $ok = $true }
+        } catch {}
+        if (-not $ok) {
+            for ($i = 0; $i -lt $secs; $i++) {
+                try {
+                    $d = Get-CimInstance Win32_PerfFormattedData_PerfDisk_PhysicalDisk -Filter "Name='_Total'" -ErrorAction Stop
+                    $idle += [math]::Min(100, [double]$d.PercentIdleTime)
+                } catch { break }
+                Start-Sleep -Seconds 1
+            }
+        }
+        if ($idle.Count -gt 0) { $M.DiskIdlePct = Get-TUBnAverage $idle }
+        if ($lat.Count -gt 0) { $M.DiskLatencyMs = [math]::Round(($lat | Measure-Object -Average).Average, 1) }
+        # Who is using the disk / CPU right now (PerfProc is rate data; one query is enough for a rough picture)
+        try {
+            $procs = @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -ErrorAction Stop | Where-Object { $_.Name -notin @('_Total', 'Idle') })
+            $M.TopDiskUsers = @($procs | Sort-Object IODataBytesPersec -Descending | Select-Object -First 3 | Where-Object { $_.IODataBytesPersec -gt 512KB } |
+                ForEach-Object { ConvertTo-TUBnAscii ("{0}: {1:N1} MB/s" -f ($_.Name -replace '#\d+$', ''), ($_.IODataBytesPersec / 1MB)) })
+            $lp = [math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS)
+            $M.TopCpuUsers = @($procs | Sort-Object PercentProcessorTime -Descending | Select-Object -First 3 | Where-Object { $_.PercentProcessorTime -gt (5 * $lp) } |
+                ForEach-Object { ConvertTo-TUBnAscii ("{0}: {1}%" -f ($_.Name -replace '#\d+$', ''), [math]::Round($_.PercentProcessorTime / $lp, 0)) })
+        } catch {}
+        if ($M.DiskIdlePct -ne $null) { Write-TU ("Drive idle {0}% of the time while nothing was running (read delay {1} ms)" -f $M.DiskIdlePct, $M.DiskLatencyMs) 'White' }
+    } catch { Write-TU "Drive activity check skipped: $($_.Exception.Message)" 'DarkYellow' }
+
+    # ---- b. CPU throttling test ----
+    $jobs = @()
+    try {
+        $cpu = Get-CimInstance Win32_Processor -ErrorAction Stop
+        foreach ($c in @($cpu)) { $logical += [int]$c.NumberOfLogicalProcessors; $cores += [int]$c.NumberOfCores }
+        $baseMHz = [int](@($cpu)[0].MaxClockSpeed)
+        if (-not $cpuName) { $cpuName = ([string]@($cpu)[0].Name -replace '\s+', ' ').Trim() }
+    } catch {}
+    if ($logical -le 0) { $logical = [math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS) }
+    $M.LogicalCPUs = $logical; $M.Cores = $cores; $M.BaseMHz = $baseMHz
+    try {
+        $sampleSec = 60; if ($short) { $sampleSec = 20 }
+        $tempIdle = Get-TUBnTempC
+        if ($tempIdle -ne $null) { $M.TempIdleC = $tempIdle }
+
+        # Every job stops by itself at this moment even if we could not stop it.
+        $endTicks = [DateTime]::UtcNow.AddSeconds($sampleSec + 45).Ticks
+        $burn = {
+            param([int64]$EndTicks)
+            $x = 0.0
+            while ([DateTime]::UtcNow.Ticks -lt $EndTicks) {
+                for ($i = 1; $i -lt 200000; $i++) { $x = [math]::Sqrt($x + $i) * 1.0000001 }
+            }
+        }
+        Write-TU ("Stress-testing the processor for about {0} seconds ({1} threads at full load)..." -f $sampleSec, $logical) 'DarkGray'
+        for ($i = 0; $i -lt $logical; $i++) {
+            try { $jobs += Start-Job -ScriptBlock $burn -ArgumentList $endTicks -ErrorAction Stop } catch {}
+        }
+        if ($jobs.Count -eq 0) { throw 'could not start the load test' }
+
+        $mode = 'Counter'
+        # Wait (max 25 s) until the processor is actually busy.
+        $warm = [Diagnostics.Stopwatch]::StartNew()
+        while ($warm.Elapsed.TotalSeconds -lt 25) {
+            $smp = Get-TUBnCpuSample ([ref]$mode) 1
+            if ($smp.Time -ne $null -and $smp.Time -ge 85) { break }
+        }
+
+        $samples = New-Object System.Collections.Generic.List[object]
+        $maxLoadTemp = $null
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $k = 0
+        while ($sw.Elapsed.TotalSeconds -lt $sampleSec) {
+            $smp = Get-TUBnCpuSample ([ref]$mode) 2
+            $smp.T = $sw.Elapsed.TotalSeconds
+            $samples.Add($smp)
+            if (($k % 3) -eq 0) {
+                $t = Get-TUBnTempC
+                if ($t -ne $null -and ($maxLoadTemp -eq $null -or $t -gt $maxLoadTemp)) { $maxLoadTemp = $t }
+            }
+            $k++
+        }
+        $total = $sw.Elapsed.TotalSeconds
+        $earlyWin = 10; $lateWin = 20
+        if ($short) { $earlyWin = 6; $lateWin = 8 }
+        $early = @($samples | Where-Object { $_.T -le ($earlyWin + 0.5) })
+        $late  = @($samples | Where-Object { $_.T -ge ($total - $lateWin) })
+        $pE = Get-TUBnAverage ($early | ForEach-Object { $_.Perf })
+        $pL = Get-TUBnAverage ($late  | ForEach-Object { $_.Perf })
+        $busy = Get-TUBnAverage ($late | ForEach-Object { $_.Time })
+        $TU_Info.CpuPerfEarly = $pE
+        $TU_Info.CpuPerfLate  = $pL
+        $M.CpuBusyPct = $busy
+        if ($maxLoadTemp -ne $null) { $TU_Info.CpuLoadTempC = $maxLoadTemp }
+
+        if ($pE -ne $null -and $pL -ne $null -and $pE -gt 0) {
+            $drop = [math]::Round(100.0 * ($pE - $pL) / $pE, 0)
+            $M.CpuDropPct = $drop
+            if ($busy -ne $null -and $busy -lt 70) {
+                $TU_Info.CpuThrottle = 'Unknown'
+                Write-TU "The processor could not be fully loaded (only $busy% busy) - throttling result is not reliable." 'DarkYellow'
+            }
+            elseif ($pL -lt 60) { $TU_Info.CpuThrottle = 'Severe' }
+            elseif ($drop -gt 25) { $TU_Info.CpuThrottle = 'Mild' }
+            else { $TU_Info.CpuThrottle = 'None' }
+            $mhzTxt = ''
+            if ($baseMHz -gt 0) { $mhzTxt = (" (about {0} -> {1} MHz)" -f [math]::Round($baseMHz * $pE / 100), [math]::Round($baseMHz * $pL / 100)) }
+            Write-TU ("Processor speed under load: {0}% -> {1}% of its rated speed{2}, busy {3}% -> throttling: {4}" -f $pE, $pL, $mhzTxt, $busy, $TU_Info.CpuThrottle) 'White'
+        } else {
+            Write-TU 'Could not read the processor speed counters - throttling test skipped.' 'DarkYellow'
+        }
+    } catch { Write-TU "Processor test skipped: $($_.Exception.Message)" 'DarkYellow' }
+    finally {
+        foreach ($j in $jobs) {
+            try { Stop-Job -Job $j -ErrorAction SilentlyContinue } catch {}
+            try { Remove-Job -Job $j -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        $jobs = @()
+    }
+
+    # ---- c(2). Drive speed ----
+    try {
+        $wtxt = Invoke-TUBnWinsatDisk $TU_SysDrive 4
+        if ($wtxt) {
+            if ($wtxt -match 'Random 16\.0 Read\s+([\d\.,]+)\s*MB/s')       { $TU_Info.DiskRandReadMBs = ConvertTo-TUBnDouble $Matches[1] }
+            if ($wtxt -match 'Sequential 64\.0 Read\s+([\d\.,]+)\s*MB/s')   { $TU_Info.DiskSeqReadMBs  = ConvertTo-TUBnDouble $Matches[1] }
+            if ($wtxt -match 'Sequential 64\.0 Write\s+([\d\.,]+)\s*MB/s')  { $M.DiskSeqWriteMBs       = ConvertTo-TUBnDouble $Matches[1] }
+            if ($wtxt -match 'Average Read Time with Sequential Writes\s+([\d\.,]+)\s*ms') { $M.DiskReadUnderWriteMs = ConvertTo-TUBnDouble $Matches[1] }
+            if ($wtxt -match 'Latency: 95th Percentile\s+([\d\.,]+)\s*ms')  { $M.DiskLat95Ms = ConvertTo-TUBnDouble $Matches[1] }
+            if ($TU_Info.DiskRandReadMBs -ne $null) { $M.DiskMethod = 'Windows benchmark (winsat)' }
+        }
+        if ($TU_Info.DiskRandReadMBs -eq $null) {
+            Write-TU 'Using the built-in file test to measure the drive instead...' 'DarkGray'
+            $f = Invoke-TUBnFileDiskTest
+            if ($f.RandReadMBs -ne $null) { $TU_Info.DiskRandReadMBs = $f.RandReadMBs }
+            if ($f.SeqReadMBs  -ne $null) { $TU_Info.DiskSeqReadMBs  = $f.SeqReadMBs }
+            if ($f.SeqWriteMBs -ne $null) { $M.DiskSeqWriteMBs = $f.SeqWriteMBs }
+            $M.DiskMethod = 'file test (temporary file, deleted afterwards)'
+        }
+        $rr = $TU_Info.DiskRandReadMBs
+        $slow = ($TU_Info.DiskType -eq 'HDD') -or ($rr -ne $null -and $rr -lt 5)
+        $busyIdle = ($M.DiskIdlePct -ne $null -and $M.DiskIdlePct -lt 20)
+        if ($slow -and $busyIdle) { $TU_Info.DiskVerdict = 'Slow drive, overloaded' }
+        elseif ($slow) { $TU_Info.DiskVerdict = 'Slow drive' }
+        elseif ($busyIdle) { $TU_Info.DiskVerdict = 'Drive overloaded' }
+        elseif ($rr -ne $null) { $TU_Info.DiskVerdict = 'OK' }
+        Write-TU ("Drive: random reads {0} MB/s, sequential reads {1} MB/s -> {2}" -f $rr, $TU_Info.DiskSeqReadMBs, $TU_Info.DiskVerdict) 'White'
+    } catch { Write-TU "Drive speed test skipped: $($_.Exception.Message)" 'DarkYellow' }
+
+    # ---- e/f. Build the ranked verdict ----
+    $list = New-Object System.Collections.Generic.List[object]
+    function _bn([int]$Score, [string]$Title, [string]$Explain, [string]$Fix, [string]$Cost) {
+        $list.Add(@{ Score = $Score; Title = $Title; Explain = $Explain; Fix = $Fix; Cost = $Cost })
+    }
+    try {
+        $age = $TU_Info.BiosAgeYears
+        $ageTxt = ''; if ($age) { $ageTxt = " This laptop is roughly $([math]::Floor([double]$age)) years old." }
+
+        # Failing drive
+        if ($TU_Info.DiskHealth -and [string]$TU_Info.DiskHealth -ne 'OK') {
+            _bn 100 'The drive may be failing - back up NOW' `
+                ("Windows reports: " + ([string]$TU_Info.DiskHealth -replace '^Warning:\s*', '') + ". A failing drive is very slow (it keeps retrying reads) and can stop working any day, taking photos, saves and documents with it.") `
+                'Copy photos, documents and game saves to a USB stick, external drive or OneDrive today. Then replace the drive with a new SSD and reinstall or clone Windows onto it.' `
+                '$35-50 for a 500 GB SSD (a shop charges ~$40-80 to fit it and move Windows)'
+        }
+
+        # Slow drive
+        $rr = $TU_Info.DiskRandReadMBs
+        $measTxt = ''
+        if ($rr -ne $null) {
+            $x = ''; if ($rr -gt 0 -and $rr -lt 15) { $x = " - a normal SSD does 20-60 MB/s, so about {0}x slower" -f [math]::Max(1, [math]::Round(30.0 / $rr, 0)) }
+            $measTxt = " (measured: small-file reads at $rr MB/s$x)"
+        }
+        if ($TU_Info.DiskType -eq 'HDD') {
+            $extra = ''
+            if ($M.DiskIdlePct -ne $null -and $M.DiskIdlePct -lt 20) { $extra = " Even with nothing open it was busy $([math]::Round(100 - $M.DiskIdlePct))% of the time." }
+            _bn 90 'The hard drive is the main reason this laptop is slow' `
+                ("Windows runs from an old spinning hard drive that reads small files dozens of times slower than an SSD$measTxt. Windows 11, browsers and games are constantly waiting on it. No software clean-up can fix this.$extra") `
+                'Replace it with a 500 GB SATA SSD (e.g. Crucial MX500, Samsung 870 EVO, WD Blue) and clone Windows onto it. Any computer shop can do it, or about 20-30 min yourself with a SATA-to-USB adapter and free cloning software (follow a YouTube video for this laptop model). Expect startup and loading 3-5x faster.' `
+                '$35-50 for the SSD (+ ~$10 USB adapter, or ~$40-80 at a shop)'
+        } elseif ($rr -ne $null -and $rr -lt 5) {
+            _bn 80 'The storage drive is much slower than it should be' `
+                ("The drive reads small files far slower than a healthy SSD$measTxt. It is either a very cheap/old drive (eMMC or DRAM-less SSD), nearly worn out, or almost full. Everything that loads files waits on it.") `
+                'If the drive is nearly full, free up space (keep at least 15% free). If it is still slow, replace it with a good 500 GB SSD (SATA or NVMe - check which one this laptop takes on crucial.com/store/advisor) and clone Windows onto it. Some cheap laptops have storage soldered on; then the only fix is a different laptop.' `
+                '$35-60 for a good SSD'
+        } elseif ($M.DiskIdlePct -ne $null -and $M.DiskIdlePct -lt 20) {
+            $who = ''; if ($M.TopDiskUsers -and $M.TopDiskUsers.Count -gt 0) { $who = ' Busiest right then: ' + ($M.TopDiskUsers -join ', ') + '.' }
+            _bn 55 'The drive was constantly busy even while the laptop was doing nothing' `
+                ("With no programs open, the drive was busy $([math]::Round(100 - $M.DiskIdlePct))% of the time, so everything you open has to wait in line.$who This is often Windows Update, an antivirus scan or a sync app and may calm down after this tune-up and a restart.") `
+                'After the tune-up and restart, open Task Manager (Ctrl+Shift+Esc), click the Disk column and see what is at the top. Uninstall or turn off anything you do not need there.' `
+                'Free'
+        }
+
+        # On battery
+        if ($M.OnBattery) {
+            $sc = 45; if ($TU_Info.CpuThrottle -eq 'Severe') { $sc = 88 }
+            _bn $sc 'It was running on battery, which slows the processor down' `
+                'When unplugged, laptops cut the processor speed to save battery - often to half speed or less. Games and browsers feel much slower on battery.' `
+                'Keep it plugged into the ORIGINAL charger (or one with the same watts printed on it) when gaming or doing anything heavy. A weak/cheap charger also makes it slow itself down.' `
+                'Free (replacement charger ~$20-35 if the original is lost or weak)'
+        }
+
+        # CPU throttling
+        $pE = $TU_Info.CpuPerfEarly; $pL = $TU_Info.CpuPerfLate
+        $tTxt = ''; if ($TU_Info.CpuLoadTempC) { $tTxt = " It reached $($TU_Info.CpuLoadTempC) C." }
+        if ($TU_Info.CpuThrottle -eq 'Severe') {
+            $why = 'overheating (dust in the fan / dried-out thermal paste) or a power limit (on battery, weak charger, or a worn battery)'
+            if ($M.OnBattery) { $why = 'running on battery (power limit), possibly made worse by heat' }
+            _bn 85 'The processor slows itself down badly under load (throttling)' `
+                ("Under full load it only ran at about $pL% of its rated speed (it started at $pE%).$tTxt That means it is being held back by $why. Games like Minecraft stutter and drop frames when this happens.$ageTxt") `
+                'Plug in the original charger. Then clean the fan and vents with compressed air and replace the thermal paste (YouTube has guides for most models). Use it on a hard flat surface, never on a bed or blanket; a cooling pad helps.' `
+                '~$10 for compressed air + thermal paste yourself, or a shop for ~$40-60; cooling pad ~$20-30'
+        } elseif ($TU_Info.CpuThrottle -eq 'Mild') {
+            _bn 60 'The processor overheats and slows down after a short time' `
+                ("Its speed dropped from $pE% to $pL% of its rated speed within one minute of full load.$tTxt That is classic thermal throttling: the cooling cannot keep up, usually because of dust and old thermal paste. Games start fine and then get choppy.$ageTxt") `
+                'Clean the fan and vents with compressed air and replace the thermal paste; use it on a hard flat surface or a cooling pad.' `
+                '~$10 for compressed air + paste yourself, or a shop for ~$40-60'
+        }
+
+        # RAM
+        $ramGB = [double]$TU_Info.RamGB
+        $slotTxt = 'Check whether there is a free memory slot first.'
+        if ($M.RamSoldered) { $slotTxt = 'This laptop appears to use soldered-on memory (LPDDR), which usually CANNOT be upgraded - check before buying.' }
+        elseif ($M.RamSlots -gt 0 -and $M.RamSticks -gt 0) {
+            if ($M.RamSlots -gt $M.RamSticks) { $slotTxt = "It has $($M.RamSlots) slots and only $($M.RamSticks) in use, so you can just add a stick." }
+            else { $slotTxt = "All $($M.RamSlots) slot(s) are in use, so replace a stick with a bigger one (or buy a matched 2 x 8 GB kit)." }
+        }
+        $typeTxt = ''; if ($M.RamType) { $typeTxt = " It uses $($M.RamType) memory" + $(if ($M.RamSpeed) { " at $($M.RamSpeed) MHz" } else { '' }) + '.' }
+        $memMeas = ''
+        if ($M.AvailMB -ne $null) { $memMeas = " Only $([math]::Round($M.AvailMB / 1024.0, 1)) GB was free with nothing open" }
+        if ($M.CommitPct -ne $null) { $memMeas += $(if ($memMeas) { ' and' } else { ' Windows had' }) + " $($M.CommitPct)% of the RAM size in use (the rest spills onto the drive)" }
+        if ($memMeas) { $memMeas += '.' }
+        if ($TU_Info.MemVerdict -eq 'Too little RAM') {
+            _bn 82 "Only $ramGB GB of memory (RAM) - far too little for Windows 11" `
+                ("Windows 11 alone uses about 3-4 GB. With a browser or Minecraft open, the laptop runs out and keeps swapping to the drive, which makes everything freeze and stutter.$memMeas") `
+                ("Upgrade to 8 GB (16 GB is better). $slotTxt$typeTxt Check the exact type with crucial.com/store/advisor.") `
+                '$20-35 for an 8 GB stick, $35-60 for 16 GB'
+        } elseif ($TU_Info.MemVerdict -eq 'Low RAM') {
+            _bn 65 'Memory (RAM) is running out' `
+                ("It has $ramGB GB of RAM and it is nearly all used.$memMeas When it runs out, Windows moves things to the drive and everything slows down - especially with a browser and Minecraft open together.") `
+                ("Add an 8 GB stick if there is a free slot (16 GB total is ideal). $slotTxt$typeTxt Check the exact type with crucial.com/store/advisor. Meanwhile, close browser tabs before gaming.") `
+                '$20-35 for an 8 GB stick'
+        }
+
+        # Graphics
+        $gpus = @($TU_Info.GPUs | Where-Object { $_ })
+        $basic = @($gpus | Where-Object { $_ -match 'Microsoft Basic Display|Microsoft Basic Render' })
+        $dedicated = @($gpus | Where-Object { $_ -match 'NVIDIA|GeForce|Quadro|RTX|GTX|Radeon RX|Radeon Pro|Radeon \d{3}M|Radeon R[579] M|FirePro|\bArc\b' })
+        $intelInt = @($gpus | Where-Object { $_ -match 'Intel' -and $_ -notmatch '\bArc\b' })
+        if ($basic.Count -gt 0 -and $dedicated.Count -eq 0 -and $intelInt.Count -eq 0) {
+            _bn 78 'The graphics driver is missing' `
+                'Windows is using its emergency "Microsoft Basic Display Adapter" driver, so the graphics chip is not being used at all. Games, videos and even scrolling are slow and choppy.' `
+                'Run Windows Update (Settings > Windows Update > Advanced options > Optional updates > Driver updates) or download the graphics driver from the laptop maker''s support page for this exact model.' `
+                'Free'
+        } elseif ($gpus.Count -gt 0 -and $dedicated.Count -eq 0) {
+            $g = ($gpus -join ', ')
+            $weak = ($g -match 'HD Graphics|UHD Graphics|Radeon\(TM\) R[2-5]|Radeon R[2-5]|AMD Radeon\(TM\) Graphics|Vega [3-8]\b')
+            $sc = 25; if ($weak) { $sc = 35 }
+            _bn $sc 'Games are limited by the built-in graphics' `
+                ("This laptop only has built-in graphics ($g), no separate gaming graphics card. Games will be limited by graphics no matter how clean Windows is; Minecraft Java can run, but at low settings.") `
+                'In games, lower the settings: Minecraft - render distance 6-8, graphics Fast, smooth lighting off, clouds off (Sodium mod via Fabric helps a lot). There is no hardware fix besides a different laptop.' `
+                'Free (a used gaming laptop starts around $300-450)'
+        }
+
+        # Weak / ancient CPU
+        if ($cpuName -match 'Celeron|Pentium|Atom|\bA4-|\bA6-|\bA9-|\bE1-|\bE2-|Athlon Silver|Core\(TM\) i[357]-[234]\d{3}|Core\(TM\) i[357]-[56]\d{3}U|Core 2' -or ($logical -gt 0 -and $logical -le 2)) {
+            _bn 50 'The processor is a basic, low-power chip' `
+                ("The processor ($cpuName, $logical threads) is an entry-level or very old chip. It is slow at heavy work like games and many browser tabs no matter how well Windows is tuned.") `
+                'Keep few programs open at once, use one browser with few tabs, and lower game settings. Upgrading the processor in a laptop is not possible.' `
+                'No fix except a newer laptop (a good used one with an SSD and 8-16 GB RAM costs ~$200-350)'
+        }
+
+        # Battery
+        if ($TU_Info.BatteryHealthPct -ne $null -and [double]$TU_Info.BatteryHealthPct -lt 50) {
+            _bn 40 'The battery is worn out' `
+                ("The battery now holds only about $($TU_Info.BatteryHealthPct)% of its original charge. A badly worn battery can make the laptop limit its own speed and shut down suddenly.") `
+                'Keep it plugged in for now. Search for a replacement battery for this exact laptop model (check the part number on the old battery).' `
+                '$30-60 for a replacement battery'
+        }
+    } catch { Write-TU "Could not build the verdict: $($_.Exception.Message)" 'DarkYellow' }
+
+    $sorted = @($list | Sort-Object { $_.Score } -Descending | Select-Object -First 4)
+    if ($sorted.Count -eq 0) {
+        $sorted = @(@{ Score = 0; Title = 'No hardware bottleneck found';
+            Explain = 'The processor kept its speed under load, the drive is reasonably fast and there is enough memory. The slowness was coming from software (junk, startup programs, background apps, updates), which is exactly what this tune-up fixes.';
+            Fix = 'Nothing to buy. Restart once a week, keep at least 15% of the drive free, and avoid installing "free" toolbars, cleaners and extra antivirus programs.';
+            Cost = 'Free' })
+    }
+    $bn = @()
+    foreach ($b in $sorted) {
+        $bn += @{ Title = (ConvertTo-TUBnAscii $b.Title); Explain = (ConvertTo-TUBnAscii $b.Explain); Fix = (ConvertTo-TUBnAscii $b.Fix); Cost = (ConvertTo-TUBnAscii $b.Cost) }
+    }
+    $TU_Info.Bottlenecks = $bn
+
+    if ($bn.Count -eq 1 -and $bn[0].Title -eq 'No hardware bottleneck found') {
+        $TU_Info.VerdictHeadline = 'No hardware bottleneck found - the hardware is fine, so the software clean-up was the right fix.'
+    } else {
+        $h = $bn[0].Title
+        if ($h -notmatch 'main reason') { $h = 'Main reason this laptop is slow: ' + $h }
+        if ($bn.Count -gt 1) { $h += (" (plus {0} other problem{1} below)" -f ($bn.Count - 1), $(if ($bn.Count -gt 2) { 's' } else { '' })) }
+        $TU_Info.VerdictHeadline = $h + '.'
+    }
+
+    # ---- g. Findings + verdict file ----
+    $first = $true
+    foreach ($b in $bn) {
+        if ($b.Title -eq 'No hardware bottleneck found') { break }
+        $pre = ''; if ($first) { $pre = 'MAIN CAUSE: ' }
+        try { Add-Finding ("{0}{1}. {2} What to do: {3} Cost: {4}." -f $pre, $b.Title, $b.Explain, $b.Fix, $b.Cost) } catch {}
+        $first = $false
+    }
+    try {
+        $vl = @($TU_Info.VerdictHeadline)
+        foreach ($b in $bn) { $vl += ("{0} - {1} ({2})" -f $b.Title, $b.Fix, $b.Cost) }
+        [IO.File]::WriteAllText((Join-Path $TU_Root 'verdict.txt'), (ConvertTo-TUBnAscii ($vl -join "`r`n")), [Text.Encoding]::ASCII)
+    } catch {}
+    Write-TU ("VERDICT: " + $TU_Info.VerdictHeadline) 'Cyan'
+}
+
+# ---------- report block ----------
+
+function Get-BottleneckReportText {
+    try {
+        $L = New-Object System.Collections.Generic.List[string]
+        $L.Add('WHY IS THIS LAPTOP SLOW? (measured)')
+        $L.Add('===================================')
+        if ($TU_Info.VerdictHeadline) { $L.Add((Format-TUBnWrap $TU_Info.VerdictHeadline 92 '')) }
+        $L.Add('')
+        $bn = @($TU_Info.Bottlenecks)
+        if ($bn.Count -eq 0 -or $null -eq $bn[0]) { $L.Add('  (The speed test did not run.)'); $L.Add('') }
+        $i = 1
+        foreach ($b in $bn) {
+            if ($null -eq $b) { continue }
+            $L.Add(("{0}. {1}" -f $i, $b.Title))
+            $L.Add((Format-TUBnWrap ("Why:  " + $b.Explain)))
+            $L.Add((Format-TUBnWrap ("Fix:  " + $b.Fix)))
+            $L.Add((Format-TUBnWrap ("Cost: " + $b.Cost)))
+            $L.Add('')
+            $i++
+        }
+
+        $M = $TU_Info.BottleneckMeasurements
+        if (-not $M) { $M = @{} }
+        $L.Add('Measurements')
+        $L.Add('------------')
+        if ($TU_Info.CPU) {
+            $pl = "  Processor:        $($TU_Info.CPU) ($($M.LogicalCPUs) threads"
+            if ($M.BaseMHz -gt 0) { $pl += ", rated $($M.BaseMHz) MHz" }
+            $L.Add($pl + ')')
+        }
+        if ($TU_Info.CpuPerfEarly -ne $null -and $TU_Info.CpuPerfLate -ne $null) {
+            $mhz = ''
+            if ($M.BaseMHz -gt 0) { $mhz = (" (~{0} -> ~{1} MHz)" -f [math]::Round($M.BaseMHz * $TU_Info.CpuPerfEarly / 100), [math]::Round($M.BaseMHz * $TU_Info.CpuPerfLate / 100)) }
+            $L.Add(("  Speed under load: {0}% -> {1}% of rated speed after ~1 min{2}; throttling: {3}" -f $TU_Info.CpuPerfEarly, $TU_Info.CpuPerfLate, $mhz, $TU_Info.CpuThrottle))
+        } else { $L.Add(("  Speed under load: not measured (throttling: {0})" -f $TU_Info.CpuThrottle)) }
+        $tparts = @()
+        if ($M.TempIdleC -ne $null) { $tparts += "$($M.TempIdleC) C at rest" }
+        if ($TU_Info.CpuLoadTempC -ne $null) { $tparts += "$($TU_Info.CpuLoadTempC) C under load" }
+        if ($tparts.Count -gt 0) { $L.Add("  Temperature:      " + ($tparts -join ', ') + ' (laptop sensor; often not exact)') }
+        else { $L.Add('  Temperature:      this laptop does not report it to Windows') }
+        $L.Add(("  Power:            {0}" -f $(if ($M.OnBattery) { 'on BATTERY during the test' } else { 'plugged in' })))
+        $dparts = @()
+        if ($TU_Info.DiskRandReadMBs -ne $null) { $dparts += "small-file reads $($TU_Info.DiskRandReadMBs) MB/s" }
+        if ($TU_Info.DiskSeqReadMBs -ne $null)  { $dparts += "big-file reads $($TU_Info.DiskSeqReadMBs) MB/s" }
+        if ($M.DiskSeqWriteMBs -ne $null)       { $dparts += "writes $($M.DiskSeqWriteMBs) MB/s" }
+        $L.Add(("  Drive ({0}):      {1}" -f $TU_Info.DiskType, $(if ($dparts.Count) { $dparts -join ', ' } else { 'not measured' })))
+        $L.Add('                    (a good SSD: 20-60 MB/s small files, 500+ MB/s big files; an old hard drive: 0.5-2 / 60-120)')
+        if ($M.DiskIdlePct -ne $null) { $L.Add(("  Drive at rest:    idle {0}% of the time{1}" -f $M.DiskIdlePct, $(if ($M.DiskLatencyMs -ne $null) { ", read delay $($M.DiskLatencyMs) ms" } else { '' }))) }
+        if ($M.TopDiskUsers -and @($M.TopDiskUsers).Count -gt 0) { $L.Add("  Using the drive:  " + (@($M.TopDiskUsers) -join ', ')) }
+        if ($M.TopCpuUsers -and @($M.TopCpuUsers).Count -gt 0)   { $L.Add("  Using the CPU:    " + (@($M.TopCpuUsers) -join ', ')) }
+        if ($M.DiskMethod) { $L.Add("  Drive test used:  $($M.DiskMethod)") }
+        $mem = "  Memory (RAM):     $($TU_Info.RamGB) GB"
+        if ($M.RamType) { $mem += " $($M.RamType)" }
+        if ($M.RamSlots -gt 0) { $mem += ", $($M.RamSticks) of $($M.RamSlots) slots used" }
+        $L.Add($mem)
+        if ($M.AvailMB -ne $null) { $L.Add(("  Memory free:      {0} GB available, {1} GB committed{2}, {3} page reads/s -> {4}" -f [math]::Round($M.AvailMB / 1024.0, 1), $M.CommitGB, $(if ($M.CommitPct -ne $null) { " ($($M.CommitPct)% of RAM)" } else { '' }), $M.PagesSec, $TU_Info.MemVerdict)) }
+        if (@($TU_Info.TopProcesses).Count -gt 0) {
+            $L.Add('  Biggest memory users at the start:')
+            foreach ($p in $TU_Info.TopProcesses) { $L.Add("    - $p") }
+        }
+        if (@($TU_Info.GPUs).Count -gt 0) { $L.Add("  Graphics:         " + (@($TU_Info.GPUs) -join ', ')) }
+        if ($TU_Info.DiskHealth) { $L.Add("  Drive health:     $($TU_Info.DiskHealth)") }
+        if ($TU_Info.BatteryHealthPct -ne $null) { $L.Add("  Battery health:   $($TU_Info.BatteryHealthPct)% of original capacity") }
+        if ($TU_Info.BiosAgeYears) { $L.Add("  Laptop age:       about $([math]::Floor([double]$TU_Info.BiosAgeYears)) years (from BIOS date)") }
+        $L.Add('')
+        return (ConvertTo-TUBnAscii ($L -join "`r`n"))
+    } catch {
+        return "WHY IS THIS LAPTOP SLOW? (measured)`r`n  (could not format the results: $($_.Exception.Message))`r`n"
+    }
+}
+# ============================================================================
+#  16-rootcause-timeline: forensic "when did it get slow and what changed" investigation
+#  Reads Windows' own records (boot timing, throttling, disk/GPU errors, updates, drivers,
+#  installs, services, tasks, reliability) and correlates them. Evidence for every claim.
+#  Defines: Invoke-RootCauseTimeline (call after Invoke-BottleneckTest), Get-RootCauseReportText
+# ============================================================================
+
+function ConvertTo-TURCAscii([string]$Text) {
+    if ($null -eq $Text) { return '' }
+    $t = $Text -replace "[\r\n\t]+", ' '
+    $t = $t -replace '[^\x20-\x7E]', '?'
+    return $t.Trim()
+}
+
+function Get-TURCShort([string]$Text, [int]$Max = 110) {
+    $t = ConvertTo-TURCAscii $Text
+    if ($t.Length -gt $Max) { $t = $t.Substring(0, $Max - 3) + '...' }
+    return $t
+}
+
+# Event data as hashtable Name -> text. Unnamed Data elements are stored as Data0, Data1, ...
+function Get-TURCEventData($Event) {
+    $h = @{}
+    try {
+        $x = [xml]$Event.ToXml()
+        $i = 0
+        $nodes = @()
+        if ($x.Event.EventData -and $x.Event.EventData.Data) { $nodes = @($x.Event.EventData.Data) }
+        foreach ($d in $nodes) {
+            $name = $null; $val = $null
+            if ($d -is [System.Xml.XmlElement]) { $name = $d.GetAttribute('Name'); $val = $d.InnerText }
+            else { $val = [string]$d }
+            if ([string]::IsNullOrEmpty($name)) { $name = "Data$i" }
+            $h[$name] = $val
+            $i++
+        }
+        if ($x.Event.UserData) {
+            foreach ($c in @($x.Event.UserData.ChildNodes)) {
+                foreach ($f in @($c.ChildNodes)) { if ($f.LocalName -and -not $h.ContainsKey($f.LocalName)) { $h[$f.LocalName] = $f.InnerText } }
+            }
+        }
+    } catch {}
+    return $h
+}
+
+function Get-TURCEvents([hashtable]$Filter, [int]$Max = 1000) {
+    try { return @(Get-WinEvent -FilterHashtable $Filter -MaxEvents $Max -ErrorAction SilentlyContinue) } catch { return @() }
+}
+
+function Get-TURCMedian($Values) {
+    $v = @($Values | Where-Object { $_ -ne $null } | Sort-Object)
+    if ($v.Count -eq 0) { return $null }
+    $m = [int][math]::Floor($v.Count / 2)
+    if ($v.Count % 2 -eq 1) { return [double]$v[$m] }
+    return ([double]$v[$m - 1] + [double]$v[$m]) / 2.0
+}
+
+# Exe base name from a command line / path, lowercased, without extension ('' if none)
+function Get-TURCExeBase([string]$Cmd) {
+    if ([string]::IsNullOrEmpty($Cmd)) { return '' }
+    $c = [Environment]::ExpandEnvironmentVariables($Cmd.Trim())
+    $p = $c
+    if ($c -match '^"([^"]+)"') { $p = $Matches[1] }
+    elseif ($c -match '^(.+?\.(exe|sys|dll|com|bat|cmd|ps1|vbs|js|scr))\b') { $p = $Matches[1] }
+    $leaf = ''
+    try { $leaf = [IO.Path]::GetFileNameWithoutExtension($p) } catch { $leaf = '' }
+    return ([string]$leaf).ToLower()
+}
+
+function Get-TURCExePath([string]$Cmd) {
+    if ([string]::IsNullOrEmpty($Cmd)) { return '' }
+    $c = [Environment]::ExpandEnvironmentVariables($Cmd.Trim())
+    if ($c -match '^"([^"]+)"') { return $Matches[1] }
+    if ($c -match '^(.+?\.(exe|com|bat|cmd|scr|ps1|vbs|js))(\s|$)') { return $Matches[1] }
+    return $c
+}
+
+# Words that must never be used to match things (too generic)
+$Global:TURC_StopWords = @('microsoft','windows','corporation','corp','inc','ltd','llc','update','updates','service','services',
+    'driver','drivers','the','for','and','x64','x86','64-bit','32-bit','version','system','host','runtime','helper','software',
+    'program','application','app','client','agent','setup','installer','launcher','common','component','components','tool','tools',
+    'package','device','devices','plus','pro','edition','security','intelligence','definition','cumulative','net','framework','visual','redistributable','c++')
+
+function Get-TURCTokens([string]$Text) {
+    $out = @()
+    foreach ($w in (([string]$Text).ToLower() -split '[^a-z0-9]+')) {
+        if ($w.Length -ge 4 -and $w -notmatch '^\d+$' -and $Global:TURC_StopWords -notcontains $w) { $out += $w }
+    }
+    return @($out | Select-Object -Unique)
+}
+
+# Third-party check for automatic fixes: not Microsoft/Windows, not hardware drivers/utilities, not security software
+function Test-TURCSafeToTouch([string]$Name, [string]$Path) {
+    $txt = ("$Name $Path").ToLower()
+    if ($txt -match '\.sys\b|\\drivers\\|\\driverstore\\') { return $false }
+    if ($Path -and $Path -match '^(?i)[a-z]:\\windows\\') { return $false }
+    $protect = 'microsoft|windows|defender|onedrive|edge|xbox|gaming ?services|gameinput|minecraft|java|explorer|svchost|dwm|' +
+        'realtek|intel|nvidia|geforce|amd|radeon|ati |synaptics|elan|alps|dolby|conexant|waves|maxx|nahimic|sound|audio|' +
+        'killer|qualcomm|atheros|broadcom|mediatek|wlan|wifi|wi-fi|bluetooth|ethernet|network|lan |storage|\brst\b|optane|nvme|' +
+        'touchpad|keyboard|mouse|logitech|\bhid\b|input|pen |wacom|display|graphics|video|camera|' +
+        'norton|symantec|mcafee|avast|avg|bitdefender|kaspersky|eset|malwarebytes|sophos|trend ?micro|webroot|avira|panda|' +
+        'f-secure|crowdstrike|sentinel|antivirus|anti-virus|firewall|vpn|tuneup|laptoptuneup|' +
+        'hp |hewlett|dell|lenovo|asus|acer|msi |samsung|toshiba|vaio|huawei|razer|alienware|armoury|myasus|vantage|smartbyte|power|battery|thermal'
+    if ($txt -match $protect) { return $false }
+    if ($Path -and (Test-Path -LiteralPath $Path -PathType Leaf -ErrorAction SilentlyContinue)) {
+        try {
+            $vi = (Get-Item -LiteralPath $Path -ErrorAction Stop).VersionInfo
+            if (("$($vi.CompanyName) $($vi.ProductName)") -match ('(?i)microsoft|' + $protect)) { return $false }
+        } catch {}
+    }
+    return $true
+}
+
+function Invoke-RootCauseTimeline {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $budgetSec = 165
+    $now = Get-Date
+    $since = $now.AddDays(-180)
+    $since30 = $now.AddDays(-30)
+    $ev = New-Object System.Collections.Generic.List[object]       # raw evidence rows for CSV
+    $changes = New-Object System.Collections.Generic.List[object]  # timeline of changes
+    $bnNew = New-Object System.Collections.Generic.List[object]    # @{Score;Title;Explain;Fix;Cost}
+    $fixed = New-Object System.Collections.Generic.List[string]
+    $notes = New-Object System.Collections.Generic.List[string]
+    $months = @()
+    for ($i = 5; $i -ge 0; $i--) { $months += $now.AddMonths(-$i).ToString('yyyy-MM') }
+
+    $addEv = {
+        param($Date, [string]$Cat, [string]$Item, [string]$Detail)
+        $ds = ''
+        if ($Date -is [datetime]) { $ds = $Date.ToString('yyyy-MM-dd HH:mm') }
+        $ev.Add([pscustomobject]@{ Date = $ds; Category = (ConvertTo-TURCAscii $Cat); Item = (Get-TURCShort $Item 200); Detail = (Get-TURCShort $Detail 400) })
+    }
+    $addChange = {
+        param([datetime]$Date, [string]$Kind, [string]$Item, [string]$Detail, [string]$Match)
+        $changes.Add([pscustomobject]@{ Date = $Date; Kind = $Kind; Item = (Get-TURCShort $Item 120); Detail = (Get-TURCShort $Detail 200); Match = ("$Item $Detail $Match").ToLower(); Exe = (Get-TURCExeBase $Match) })
+        & $addEv $Date ("Change: " + $Kind) $Item $Detail
+    }
+    $overBudget = { return ($sw.Elapsed.TotalSeconds -gt $budgetSec) }
+    Write-TU 'Root-cause investigation: reading Windows'' own records for the last 6 months...' 'Cyan'
+
+    # ------------------------------------------------------------------
+    # 1. Windows' own slowdown records (Diagnostics-Performance)
+    # ------------------------------------------------------------------
+    $bootByMonth = @{}; $shutByMonth = @{}; $resumeByMonth = @{}
+    $boots = New-Object System.Collections.Generic.List[object]
+    $culprits = @{}
+    $perfLogOk = $false
+    try {
+        $dpLog = 'Microsoft-Windows-Diagnostics-Performance/Operational'
+        $base = Get-TURCEvents @{ LogName = $dpLog; Id = 100, 200, 300; StartTime = $since } 3000
+        if ($base.Count -gt 0) { $perfLogOk = $true }
+        foreach ($e in $base) {
+            $d = Get-TURCEventData $e
+            $mk = $e.TimeCreated.ToString('yyyy-MM')
+            if ($e.Id -eq 100) {
+                $ms = 0.0; [void][double]::TryParse([string]$d['BootTime'], [ref]$ms)
+                if ($ms -gt 0 -and $ms -lt 3600000) {
+                    if (-not $bootByMonth.ContainsKey($mk)) { $bootByMonth[$mk] = New-Object System.Collections.Generic.List[double] }
+                    $bootByMonth[$mk].Add($ms / 1000.0)
+                    $boots.Add([pscustomobject]@{ Date = $e.TimeCreated; Sec = [math]::Round($ms / 1000.0, 1) })
+                    & $addEv $e.TimeCreated 'Boot time' ("{0:N1} s" -f ($ms / 1000.0)) ("MainPath {0} ms, PostBoot {1} ms" -f $d['MainPathBootTime'], $d['BootPostBootTime'])
+                }
+            } elseif ($e.Id -eq 200) {
+                $ms = 0.0; [void][double]::TryParse([string]$d['ShutdownTime'], [ref]$ms)
+                if ($ms -gt 0) { if (-not $shutByMonth.ContainsKey($mk)) { $shutByMonth[$mk] = New-Object System.Collections.Generic.List[double] }; $shutByMonth[$mk].Add($ms / 1000.0) }
+            } else {
+                $ms = 0.0
+                foreach ($k in 'TotalTime', 'ResumeTime', 'BootTime') { if ($d.ContainsKey($k)) { [void][double]::TryParse([string]$d[$k], [ref]$ms); if ($ms -gt 0) { break } } }
+                if ($ms -gt 0) { if (-not $resumeByMonth.ContainsKey($mk)) { $resumeByMonth[$mk] = New-Object System.Collections.Generic.List[double] }; $resumeByMonth[$mk].Add($ms / 1000.0) }
+            }
+        }
+        $degIds = @(@(101..110), @(201..210), @(301..310))
+        $phase = @('startup', 'shutdown', 'resume')
+        for ($g = 0; $g -lt 3; $g++) {
+            $evs = Get-TURCEvents @{ LogName = $dpLog; Id = $degIds[$g]; StartTime = $since } 2000
+            foreach ($e in $evs) {
+                $d = Get-TURCEventData $e
+                $name = [string]$d['FriendlyName']
+                if ([string]::IsNullOrEmpty($name)) { $name = [string]$d['Name'] }
+                $path = [string]$d['Path']
+                if ([string]::IsNullOrEmpty($name) -and $path) { try { $name = [IO.Path]::GetFileName($path) } catch {} }
+                if ([string]::IsNullOrEmpty($name)) { continue }
+                $degMs = 0.0; [void][double]::TryParse([string]$d['DegradationTime'], [ref]$degMs)
+                $totMs = 0.0; [void][double]::TryParse([string]$d['TotalTime'], [ref]$totMs)
+                if ($degMs -le 0) { $degMs = $totMs }
+                $kind = 'app'
+                if (($e.Id % 100) -eq 2 -or $path -match '(?i)\.sys$' -or [string]$d['Name'] -match '(?i)\.sys$') { $kind = 'driver' }
+                elseif (($e.Id % 100) -eq 3) { $kind = 'service' }
+                elseif (($e.Id % 100) -eq 9) { $kind = 'device' }
+                $key = $name.ToLower()
+                if (-not $culprits.ContainsKey($key)) {
+                    $culprits[$key] = [pscustomobject]@{ Name = (Get-TURCShort $name 60); FileName = [string]$d['Name']; Path = $path; Kind = $kind; Count = 0; DegSec = 0.0; First = $e.TimeCreated; Last = $e.TimeCreated; Phases = @(); Version = [string]$d['FileVersion']; Company = [string]$d['CompanyName'] }
+                }
+                $c = $culprits[$key]
+                $c.Count++
+                $c.DegSec += ($degMs / 1000.0)
+                if ($e.TimeCreated -lt $c.First) { $c.First = $e.TimeCreated }
+                if ($e.TimeCreated -gt $c.Last) { $c.Last = $e.TimeCreated }
+                if ($c.Phases -notcontains $phase[$g]) { $c.Phases += $phase[$g] }
+                if (-not $c.Path -and $path) { $c.Path = $path }
+                & $addEv $e.TimeCreated ("Slow " + $phase[$g] + " (event " + $e.Id + ")") $name ("{0} slowed {1} by {2:N1} s (total {3:N1} s) {4}" -f $kind, $phase[$g], ($degMs / 1000.0), ($totMs / 1000.0), $path)
+            }
+        }
+    } catch { Write-TU "Could not read boot records: $($_.Exception.Message)" 'DarkYellow' }
+    $topCulprits = @($culprits.Values | Sort-Object DegSec -Descending | Select-Object -First 10)
+
+    # ------------------------------------------------------------------
+    # 2. Throttling / power / hardware-error evidence
+    # ------------------------------------------------------------------
+    $thr30 = 0; $thr180 = 0; $thrWorst = 101; $thrSec30 = 0.0; $thrByMonth = @{}
+    $kp41 = @(); $whea = @()
+    $sysOk = ((Get-TURCEvents @{ LogName = 'System'; StartTime = $since } 1).Count -gt 0)
+    try {
+        $tev = Get-TURCEvents @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Processor-Power'; Id = 37; StartTime = $since } 3000
+        foreach ($e in $tev) {
+            $d = Get-TURCEventData $e
+            $pct = $null; $secs = 0.0
+            foreach ($k in $d.Keys) {
+                if ($k -match '(?i)perc') { $tmp = 0.0; if ([double]::TryParse([string]$d[$k], [ref]$tmp) -and $tmp -gt 0 -and $tmp -le 100) { $pct = $tmp } }
+                elseif ($k -match '(?i)time|sec|duration') { $tmp = 0.0; if ([double]::TryParse([string]$d[$k], [ref]$tmp)) { $secs = $tmp } }
+            }
+            if ($pct -eq $null -or $secs -eq 0) {
+                $msg = ''; try { $msg = [string]$e.Message } catch {}
+                if ($pct -eq $null -and $msg -match '(\d{1,3})\s*(percent|%)') { $pct = [double]$Matches[1] }
+                if ($secs -eq 0 -and $msg -match '(\d+)\s*seconds') { $secs = [double]$Matches[1] }
+            }
+            $thr180++
+            $mk = $e.TimeCreated.ToString('yyyy-MM')
+            if (-not $thrByMonth.ContainsKey($mk)) { $thrByMonth[$mk] = 0 }
+            $thrByMonth[$mk]++
+            if ($e.TimeCreated -ge $since30) {
+                $thr30++; $thrSec30 += $secs
+                if ($pct -ne $null -and $pct -lt $thrWorst) { $thrWorst = $pct }
+            }
+            $pTxt = 'speed limit not stated'; if ($pct -ne $null) { $pTxt = "CPU limited to $pct% of max" }
+            & $addEv $e.TimeCreated 'Firmware throttling (Kernel-Processor-Power 37)' $pTxt ("processor $($d['Number']), {0} s in reduced state since last report" -f $secs)
+        }
+        $kp41 = Get-TURCEvents @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 41; StartTime = $since } 500
+        foreach ($e in $kp41) { & $addEv $e.TimeCreated 'Unexpected shutdown (Kernel-Power 41)' 'Laptop lost power or froze and was forced off' ("BugcheckCode " + (Get-TURCEventData $e)['BugcheckCode']) }
+        $whea = Get-TURCEvents @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WHEA-Logger'; Id = 17, 18, 19, 47; StartTime = $since } 500
+        foreach ($e in $whea) { $m = ''; try { $m = $e.Message } catch {}; & $addEv $e.TimeCreated ("Hardware error (WHEA " + $e.Id + ")") 'WHEA-Logger' $m }
+    } catch { Write-TU "Could not read throttling records: $($_.Exception.Message)" 'DarkYellow' }
+    if ($thrWorst -gt 100) { $thrWorst = $null }
+
+    # ------------------------------------------------------------------
+    # 3. Storage errors
+    # ------------------------------------------------------------------
+    $diskErr = New-Object System.Collections.Generic.List[object]
+    try {
+        $sev = Get-TURCEvents @{ LogName = 'System'; Id = 7, 51, 153, 129, 55, 98, 161; StartTime = $since } 3000
+        foreach ($e in $sev) {
+            $p = [string]$e.ProviderName; $ok = $false; $what = ''
+            if ($p -eq 'disk' -and $e.Id -in 7, 51, 153) { $ok = $true; $what = @{ 7 = 'bad block on the drive'; 51 = 'error during a paging (read/write) operation'; 153 = 'read/write had to be retried' }[$e.Id] }
+            elseif ($p -match '(?i)^(storahci|stornvme|iaStor\w*|amdsata|amd_sata|nvme\w*|stornvme)$' -and $e.Id -eq 129) { $ok = $true; $what = 'drive stopped responding and had to be reset' }
+            elseif ($p -match '(?i)ntfs' -and $e.Id -eq 55) { $ok = $true; $what = 'file system corruption found' }
+            elseif ($p -match '(?i)ntfs' -and $e.Id -eq 98 -and $e.Level -le 3) { $ok = $true; $what = 'volume needs a disk check (corruption)' }
+            elseif ($p -eq 'volmgr' -and $e.Id -eq 161) { $ok = $true; $what = 'crash dump could not be written' }
+            if (-not $ok) { continue }
+            $diskErr.Add([pscustomobject]@{ Date = $e.TimeCreated; Provider = $p; Id = $e.Id; What = $what })
+            $m = ''; try { $m = $e.Message } catch {}
+            & $addEv $e.TimeCreated ("Storage error ($p $($e.Id))") $what $m
+        }
+    } catch {}
+    $diskRecent = @($diskErr | Where-Object { $_.Date -ge $now.AddDays(-60) -and $_.Id -ne 161 })
+
+    # ------------------------------------------------------------------
+    # 4. Graphics driver resets
+    # ------------------------------------------------------------------
+    $tdr = @(); $lke = New-Object System.Collections.Generic.List[object]
+    try {
+        $tdr = @(Get-TURCEvents @{ LogName = 'System'; Id = 4101; StartTime = $since } 500 | Where-Object { $_.ProviderName -match '(?i)^display$' })
+        foreach ($e in $tdr) { & $addEv $e.TimeCreated 'Graphics driver reset (Display 4101)' 'Display driver stopped responding and recovered' '' }
+        $wer = Get-TURCEvents @{ LogName = 'Application'; ProviderName = 'Windows Error Reporting'; Id = 1001; StartTime = $since } 1500
+        foreach ($e in $wer) {
+            $x = ''; try { $x = $e.ToXml() } catch {}
+            if ($x -notmatch 'LiveKernelEvent') { continue }
+            $code = ''
+            if ($x -match '<Data[^>]*>\s*(141|117|1a1|1a8|1b8|193)\s*</Data>') { $code = $Matches[1] }
+            if ($code -eq '') { continue }
+            $lke.Add([pscustomobject]@{ Date = $e.TimeCreated; Code = $code })
+            & $addEv $e.TimeCreated ("LiveKernelEvent $code") 'Graphics/hardware hang recorded by Windows' ''
+        }
+    } catch {}
+
+    # ------------------------------------------------------------------
+    # 5. Change timeline (last 180 days)
+    # ------------------------------------------------------------------
+    $kbSeen = @{}
+    # (a) Windows updates
+    try {
+        $wuJob = {
+            $out = @()
+            try {
+                $s = New-Object -ComObject Microsoft.Update.Session
+                $q = $s.CreateUpdateSearcher()
+                $n = $q.GetTotalHistoryCount()
+                if ($n -gt 400) { $n = 400 }
+                if ($n -gt 0) {
+                    foreach ($h in $q.QueryHistory(0, $n)) {
+                        if (-not $h.Title) { continue }
+                        $out += [pscustomobject]@{ Title = [string]$h.Title; Date = ([datetime]$h.Date).ToLocalTime(); Result = [int]$h.ResultCode; Op = [int]$h.Operation }
+                    }
+                }
+            } catch {}
+            $out
+        }
+        $hist = @(Invoke-WithTimeout $wuJob 1)
+        $resTxt = @{ 1 = 'in progress'; 2 = 'installed'; 3 = 'installed with errors'; 4 = 'FAILED'; 5 = 'aborted' }
+        foreach ($h in $hist) {
+            if (-not $h -or -not $h.Title) { continue }
+            $d = [datetime]$h.Date
+            if ($d -lt $since) { continue }
+            $kb = ''; if ($h.Title -match '(KB\d{6,8})') { $kb = $Matches[1] }
+            $op = 'install'; if ($h.Op -eq 2) { $op = 'uninstall' }
+            $r = $resTxt[[int]$h.Result]
+            if ($h.Title -match '(?i)Security Intelligence Update|Definition Update|antimalware platform') { & $addEv $d 'Defender definitions (ignored)' $h.Title $r; continue }
+            if ($kb) { $kbSeen[$kb] = $true }
+            & $addChange $d 'Windows update' $h.Title ("$op $r $kb") $kb
+        }
+        foreach ($hf in @(Get-HotFix -ErrorAction SilentlyContinue)) {
+            if (-not $hf.InstalledOn -or [datetime]$hf.InstalledOn -lt $since) { continue }
+            if ($kbSeen.ContainsKey([string]$hf.HotFixID)) { continue }
+            & $addChange ([datetime]$hf.InstalledOn) 'Windows update' ("$($hf.HotFixID) $($hf.Description)") 'from Get-HotFix' ([string]$hf.HotFixID)
+        }
+    } catch {}
+
+    # (b) Driver installs
+    $drvSeen = @{}
+    try {
+        $up = @(Get-TURCEvents @{ LogName = 'System'; Id = 20001, 20003; StartTime = $since } 500 | Where-Object { $_.ProviderName -match 'UserPnp' })
+        foreach ($e in $up) {
+            $d = Get-TURCEventData $e
+            $drv = [string]$d['DriverFileName']; if (-not $drv) { $drv = [string]$d['DriverName'] }
+            $dev = [string]$d['DeviceInstanceID']; if (-not $dev) { $dev = [string]$d['DeviceInstanceId'] }
+            if (-not $drv) { $m = ''; try { $m = $e.Message } catch {}; if ($m -match 'driver (\S+)') { $drv = $Matches[1] }; if ($m -match 'Device Instance ID (\S+)') { $dev = $Matches[1] } }
+            $k = "$drv|$($e.TimeCreated.ToString('yyyyMMdd'))"
+            if ($drvSeen.ContainsKey($k)) { continue }; $drvSeen[$k] = $true
+            & $addChange $e.TimeCreated 'Driver install' ("Driver $drv") ("device $dev (UserPnp $($e.Id))") $drv
+        }
+        $kp = Get-TURCEvents @{ LogName = 'Microsoft-Windows-Kernel-PnP/Configuration'; Id = 400; StartTime = $since } 1500
+        foreach ($e in $kp) {
+            $d = Get-TURCEventData $e
+            $drv = [string]$d['DriverName']; $dev = [string]$d['DeviceInstanceId']
+            $ver = [string]$d['DriverVersion']; $prov = [string]$d['DriverProvider']; $ddate = [string]$d['DriverDate']
+            if (-not $drv) { continue }
+            $k = "$drv|$ver"
+            if ($drvSeen.ContainsKey($k)) { continue }; $drvSeen[$k] = $true
+            & $addChange $e.TimeCreated 'Driver configured' ("$drv $ver ($prov)") ("device $dev, driver date $ddate, inbox $($d['DriverInbox'])") $drv
+        }
+        # 410 repeats at every boot: only report devices whose FIRST start in the log is well after the log begins (new hardware/driver)
+        $k410 = Get-TURCEvents @{ LogName = 'Microsoft-Windows-Kernel-PnP/Configuration'; Id = 410; StartTime = $since } 3000
+        if ($k410.Count -gt 0) {
+            $oldest = ($k410 | Sort-Object TimeCreated | Select-Object -First 1).TimeCreated
+            $firstStart = @{}
+            foreach ($e in $k410) {
+                $d = Get-TURCEventData $e
+                $dev = [string]$d['DeviceInstanceId']; if (-not $dev) { continue }
+                if (-not $firstStart.ContainsKey($dev) -or $e.TimeCreated -lt $firstStart[$dev].Date) { $firstStart[$dev] = [pscustomobject]@{ Date = $e.TimeCreated; Drv = [string]$d['DriverName'] } }
+            }
+            foreach ($dev in $firstStart.Keys) {
+                $f = $firstStart[$dev]
+                if ($f.Date -gt $oldest.AddDays(14) -and $dev -notmatch '(?i)^SWD\\|^USB\\VID_.*\\[0-9A-F]{8}|STORAGE\\VOLUME') {
+                    & $addChange $f.Date 'New device first started' ("$($f.Drv)") ("device $dev (Kernel-PnP 410)") $f.Drv
+                }
+            }
+        }
+        # setupapi.dev.log, last 2 MB
+        $sa = Join-Path $env:windir 'INF\setupapi.dev.log'
+        if (Test-Path -LiteralPath $sa) {
+            $fs = $null
+            try {
+                $fs = New-Object IO.FileStream($sa, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+                $len = [int64]2MB; if ($fs.Length -lt $len) { $len = $fs.Length }
+                [void]$fs.Seek(-$len, [IO.SeekOrigin]::End)
+                $buf = New-Object byte[] $len
+                $read = $fs.Read($buf, 0, [int]$len)
+                $txt = [Text.Encoding]::ASCII.GetString($buf, 0, $read)
+                $hdr = $null
+                foreach ($ln in ($txt -split "`r?`n")) {
+                    if ($ln -match '^>>>\s+\[(Device Install.*|Setup Import Driver Package.*|Install Driver Updates.*)\]') { $hdr = $Matches[1]; continue }
+                    if ($hdr -and $ln -match '^>>>\s+Section start (\d{4})/(\d{2})/(\d{2}) (\d{2}):(\d{2}):(\d{2})') {
+                        try {
+                            $dt = New-Object DateTime -ArgumentList @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3], [int]$Matches[4], [int]$Matches[5], [int]$Matches[6])
+                            if ($dt -ge $since) {
+                                $k = "$hdr|$($dt.ToString('yyyyMMdd'))"
+                                if (-not $drvSeen.ContainsKey($k)) {
+                                    $drvSeen[$k] = $true
+                                    $inf = ''; if ($hdr -match '([\w\-\.]+\.inf)') { $inf = $Matches[1] }
+                                    & $addChange $dt 'Driver setup (setupapi)' $hdr 'setupapi.dev.log' $inf
+                                }
+                            }
+                        } catch {}
+                        $hdr = $null
+                    }
+                }
+            } catch {} finally { if ($fs) { $fs.Close() } }
+        }
+    } catch {}
+
+    # (c) Programs installed
+    $progs = @()
+    try {
+        $progs = @(Get-InstalledPrograms)
+        $pSeen = @{}
+        foreach ($p in $progs) {
+            $idt = [string]$p.InstallDate
+            if ($idt -notmatch '^\d{8}$') { continue }
+            $dt = $null
+            try { $dt = [datetime]::ParseExact($idt, 'yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture) } catch { continue }
+            if ($dt -lt $since -or $dt -gt $now.AddDays(1)) { continue }
+            $pSeen[([string]$p.DisplayName).ToLower()] = $true
+            & $addChange $dt 'Program installed/updated' ([string]$p.DisplayName) ("version $($p.DisplayVersion), by $($p.Publisher), in $($p.InstallLocation)") ([string]$p.InstallLocation)
+        }
+        $msi = @(Get-TURCEvents @{ LogName = 'Application'; Id = 11707, 1033; StartTime = $since } 600 | Where-Object { $_.ProviderName -eq 'MsiInstaller' })
+        foreach ($e in $msi) {
+            $m = ''; try { $m = [string]$e.Message } catch {}
+            $pn = ''
+            if ($m -match 'Product Name:\s*(.+?)\.\s*Product Version:\s*([^\.\s]+[^\s]*)') { $pn = $Matches[1] }
+            elseif ($m -match 'Product:\s*(.+?)\s*--') { $pn = $Matches[1] }
+            if (-not $pn) { continue }
+            $k = "msi|$($pn.ToLower())|$($e.TimeCreated.ToString('yyyyMMdd'))"
+            if ($pSeen.ContainsKey($k)) { continue }; $pSeen[$k] = $true
+            & $addChange $e.TimeCreated 'Program installed (MSI)' $pn ("MsiInstaller $($e.Id)") ''
+        }
+    } catch {}
+
+    # (d) New services
+    try {
+        $svc = @(Get-TURCEvents @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7045; StartTime = $since } 400)
+        foreach ($e in $svc) {
+            $d = Get-TURCEventData $e
+            & $addChange $e.TimeCreated 'New service' ([string]$d['ServiceName']) ("$($d['ImagePath']) start=$($d['StartType']) account=$($d['AccountName'])") ([string]$d['ImagePath'])
+        }
+    } catch {}
+
+    # (e) Scheduled tasks
+    $susTasks = New-Object System.Collections.Generic.List[object]
+    try {
+        $tr = Get-TURCEvents @{ LogName = 'Microsoft-Windows-TaskScheduler/Operational'; Id = 106; StartTime = $since } 400
+        foreach ($e in $tr) {
+            $d = Get-TURCEventData $e
+            $tn = [string]$d['TaskName']
+            if ($tn -match '^\\Microsoft\\') { continue }
+            & $addChange $e.TimeCreated 'Scheduled task registered' $tn ("user $($d['UserContext'])") $tn
+        }
+        if (-not (& $overBudget)) {
+            foreach ($t in @(Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+                $acts = @($t.Actions | Where-Object { $_.Execute } | ForEach-Object { [Environment]::ExpandEnvironmentVariables(([string]$_.Execute).Trim('"')) })
+                $actTxt = ($acts -join '; ')
+                $regDate = $null
+                if ($t.Date) { try { $regDate = [datetime]::Parse([string]$t.Date, [Globalization.CultureInfo]::InvariantCulture) } catch {} }
+                $sus = $false
+                foreach ($a in $acts) {
+                    if ($a -match '(?i)\\AppData\\|\\Temp\\|\\Users\\Public\\' -or $a -match '(?i)^[a-z]:\\ProgramData\\[^\\]+$') { $sus = $true }
+                }
+                $full = "$($t.TaskPath)$($t.TaskName)"
+                if ($sus) {
+                    $exe = ''; foreach ($a in $acts) { if ($a -match '(?i)\.(exe|scr|com|bat|cmd|vbs|js|ps1)$') { $exe = $a; break } }
+                    $sig = 'n/a'
+                    if ($exe -and (Test-Path -LiteralPath $exe)) { try { $sig = [string](Get-AuthenticodeSignature -LiteralPath $exe -ErrorAction Stop).Status } catch {} }
+                    elseif ($exe) { $sig = 'file missing' }
+                    $susTasks.Add([pscustomobject]@{ Task = $t; Name = $full; Exe = $exe; Sig = $sig; Date = $regDate; State = [string]$t.State })
+                    & $addEv $regDate 'Suspicious scheduled task' $full ("runs $actTxt; signature $sig; state $($t.State)")
+                }
+                if ($regDate -and $regDate -ge $since -and $regDate -le $now.AddDays(1) -and $t.TaskPath -notmatch '^\\Microsoft\\') {
+                    & $addChange $regDate 'Scheduled task created' $full ("runs $actTxt") $actTxt
+                }
+            }
+        }
+    } catch {}
+
+    # (f) Reliability Monitor
+    $relByMonth = @{}; $relByProd = @{}
+    try {
+        if (-not (& $overBudget)) {
+            $dmtf = [Management.ManagementDateTimeConverter]::ToDmtfDateTime($since)
+            $recs = @(Get-CimInstance -ClassName Win32_ReliabilityRecords -Filter "TimeGenerated >= '$dmtf'" -OperationTimeoutSec 60 -ErrorAction SilentlyContinue)
+            foreach ($r in $recs) {
+                $src = [string]$r.SourceName; $id = [int]$r.EventIdentifier
+                $type = ''
+                if ($src -eq 'Application Error' -and $id -eq 1000) { $type = 'crash' }
+                elseif ($src -eq 'Application Hang' -and $id -eq 1002) { $type = 'hang' }
+                elseif ($src -eq 'MsiInstaller' -and $id -eq 11708) { $type = 'failed install' }
+                elseif ($src -match 'WindowsUpdateClient' -and $id -eq 20) { $type = 'failed update' }
+                elseif ($src -eq 'EventLog' -and $id -eq 6008) { $type = 'unexpected shutdown' }
+                elseif ($src -match 'Windows Error Reporting' -and [string]$r.Message -match 'LiveKernelEvent') { $type = 'hardware/driver hang' }
+                if (-not $type) { continue }
+                $dt = $r.TimeGenerated
+                if ($dt -isnot [datetime]) { try { $dt = [Management.ManagementDateTimeConverter]::ToDateTime([string]$r.TimeGenerated) } catch { continue } }
+                $mk = $dt.ToString('yyyy-MM')
+                if (-not $relByMonth.ContainsKey($mk)) { $relByMonth[$mk] = 0 }
+                $relByMonth[$mk]++
+                $prod = [string]$r.ProductName; if (-not $prod) { $prod = $src }
+                $pk = "$type|$prod"
+                if (-not $relByProd.ContainsKey($pk)) { $relByProd[$pk] = [pscustomobject]@{ Type = $type; Product = (Get-TURCShort $prod 50); Count = 0; First = $dt } }
+                $relByProd[$pk].Count++
+                if ($dt -lt $relByProd[$pk].First) { $relByProd[$pk].First = $dt }
+                & $addEv $dt ("Reliability: $type") $prod ([string]$r.Message)
+            }
+        } else { $notes.Add('Reliability Monitor skipped (time limit).') }
+    } catch {}
+
+    # (g) Windows feature upgrade
+    $osUpgrade = $null
+    try {
+        $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+        $osInst = ([datetime]'1970-01-01').AddSeconds([double]$cv.InstallDate).ToLocalTime()
+        $curVer = [string]$cv.DisplayVersion; if (-not $curVer) { $curVer = [string]$cv.ReleaseId }
+        $prevVer = ''; $prevBuild = ''
+        foreach ($k in @(Get-ChildItem 'HKLM:\SYSTEM\Setup' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'Source OS*' })) {
+            $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+            $v = [string]$p.DisplayVersion; if (-not $v) { $v = [string]$p.ReleaseId }
+            $kd = $null
+            if ($k.PSChildName -match 'Updated on (\d+)/(\d+)/(\d+) (\d+):(\d+):(\d+)') {
+                try { $kd = New-Object DateTime -ArgumentList @([int]$Matches[3], [int]$Matches[1], [int]$Matches[2], [int]$Matches[4], [int]$Matches[5], [int]$Matches[6]) } catch {}
+            }
+            & $addEv $kd 'Previous Windows version' ("$($p.ProductName) $v build $($p.CurrentBuild)") $k.PSChildName
+            if ($kd -and [math]::Abs(($kd - $osInst).TotalDays) -lt 3) { $prevVer = $v; $prevBuild = [string]$p.CurrentBuild }
+        }
+        & $addEv $osInst 'Current Windows installed' ("$($cv.ProductName) $curVer build $($cv.CurrentBuild).$($cv.UBR)") 'CurrentVersion\InstallDate'
+        if ($osInst -ge $since) {
+            $from = ''; if ($prevVer) { $from = " (upgraded from $prevVer build $prevBuild)" }
+            $osUpgrade = [pscustomobject]@{ Date = $osInst; To = $curVer; From = $prevVer }
+            & $addChange $osInst 'Windows feature upgrade' ("Windows $curVer installed$from") ("build $($cv.CurrentBuild)") 'windows feature upgrade'
+        }
+    } catch {}
+
+    # ------------------------------------------------------------------
+    # 6. Correlate: change point
+    # ------------------------------------------------------------------
+    $monthRows = @()
+    foreach ($mk in $months) {
+        $bAvg = $null; $bN = 0
+        if ($bootByMonth.ContainsKey($mk)) { $bN = $bootByMonth[$mk].Count; $bAvg = [math]::Round((($bootByMonth[$mk] | Measure-Object -Average).Average), 1) }
+        $sAvg = $null; if ($shutByMonth.ContainsKey($mk)) { $sAvg = [math]::Round((($shutByMonth[$mk] | Measure-Object -Average).Average), 1) }
+        $rN = 0; if ($relByMonth.ContainsKey($mk)) { $rN = $relByMonth[$mk] }
+        $tN = 0; if ($thrByMonth.ContainsKey($mk)) { $tN = $thrByMonth[$mk] }
+        $dN = @($diskErr | Where-Object { $_.Date.ToString('yyyy-MM') -eq $mk }).Count
+        $gN = @($tdr | Where-Object { $_.TimeCreated.ToString('yyyy-MM') -eq $mk }).Count + @($lke | Where-Object { $_.Date.ToString('yyyy-MM') -eq $mk }).Count
+        $monthRows += [pscustomobject]@{ Month = $mk; BootAvg = $bAvg; Boots = $bN; ShutAvg = $sAvg; Problems = $rN; Throttle = $tN; Disk = $dN; Gpu = $gN }
+    }
+    $cpDate = $null; $cpWhy = ''; $cpSource = ''
+    try {
+        $prev = @()
+        foreach ($r in $monthRows) {
+            if ($r.BootAvg -ne $null) {
+                $med = Get-TURCMedian $prev
+                if ($med -ne $null -and $prev.Count -ge 1 -and $r.BootAvg -gt 1.5 * $med) {
+                    $thr = 1.5 * $med
+                    $first = $boots | Where-Object { $_.Date.ToString('yyyy-MM') -eq $r.Month -and $_.Sec -gt $thr } | Sort-Object Date | Select-Object -First 1
+                    if ($first) { $cpDate = $first.Date } else { $cpDate = [datetime]::ParseExact($r.Month + '-01', 'yyyy-MM-dd', $null) }
+                    $cpWhy = ("average start-up time jumped to {0} s in {1} (earlier months: about {2:N1} s); first slow start recorded {3}" -f $r.BootAvg, $r.Month, $med, $cpDate.ToString('yyyy-MM-dd'))
+                    $cpSource = 'boot'
+                    break
+                }
+                $prev += $r.BootAvg
+            }
+        }
+        if (-not $cpDate) {
+            $prevR = @()
+            foreach ($r in $monthRows) {
+                if ($prevR.Count -ge 1) {
+                    $avgPrev = ($prevR | Measure-Object -Average).Average
+                    if ($r.Problems -ge 5 -and $r.Problems -ge 2 * [math]::Max($avgPrev, 1)) {
+                        $cpDate = [datetime]::ParseExact($r.Month + '-01', 'yyyy-MM-dd', $null).AddDays(14)
+                        $cpWhy = ("crashes/hangs/failures jumped to {0} in {1} (earlier months averaged {2:N1})" -f $r.Problems, $r.Month, $avgPrev)
+                        $cpSource = 'reliability'
+                        break
+                    }
+                }
+                $prevR += $r.Problems
+            }
+        }
+    } catch {}
+    if (-not $cpDate) {
+        $cpDate = $now.AddDays(-60)
+        $cpWhy = 'Windows'' records do not show a clear jump. Using the owner''s report ("about 2 months ago") as the centre of the search - this date is NOT proven by records.'
+        $cpSource = 'owner'
+    }
+    & $addEv $cpDate 'Change point' 'When it got slow' $cpWhy
+    $winFrom = $cpDate.AddDays(-21); $winTo = $cpDate.AddDays(21)
+    $inWindow = @($changes | Where-Object { $_.Date -ge $winFrom -and $_.Date -le $winTo } | Sort-Object Date)
+
+    # Prime suspects: in window AND (boot-degradation culprit OR top live consumer)
+    $live = @()
+    if ($TU_Info.ContainsKey('LiveTopProcesses') -and $TU_Info.LiveTopProcesses) {
+        foreach ($lp in @($TU_Info.LiveTopProcesses)) { if ($lp -and $lp.Name) { $live += [pscustomobject]@{ Name = [string]$lp.Name; Path = [string]$lp.Path; Detail = ("CPU {0}%, disk {1} MB/s, RAM {2} MB" -f $lp.CpuPct, $lp.DiskMBs, $lp.MemMB) } } }
+    }
+    if ($TU_Info.TopProcesses) {
+        foreach ($tp in @($TU_Info.TopProcesses)) { $s = [string]$tp; if ($s -match '^([^\s\(]+)') { $live += [pscustomobject]@{ Name = $Matches[1]; Path = ''; Detail = (Get-TURCShort $s 80) } } }
+    }
+    $suspects = New-Object System.Collections.Generic.List[object]
+    foreach ($ch in $inWindow) {
+        $why = @()
+        $chTok = Get-TURCTokens ("$($ch.Item)")
+        foreach ($c in $topCulprits + @($culprits.Values | Where-Object { $_.Count -ge 2 })) {
+            if (-not $c) { continue }
+            $cb = Get-TURCExeBase $c.FileName; if (-not $cb) { $cb = Get-TURCExeBase $c.Path }
+            $hit = $false
+            if ($cb.Length -ge 4 -and ($ch.Match -match [regex]::Escape($cb))) { $hit = $true }
+            elseif ($ch.Exe.Length -ge 4 -and ("$($c.Name) $($c.Path) $($c.FileName)".ToLower() -match [regex]::Escape($ch.Exe))) { $hit = $true }
+            elseif ($c.Path -and $ch.Kind -like 'Program*' -and $ch.Detail -match 'in ([A-Za-z]:\\.+)$') { $loc = $Matches[1].TrimEnd('\'); if ($loc.Length -gt 6 -and $c.Path.StartsWith($loc, [StringComparison]::OrdinalIgnoreCase)) { $hit = $true } }
+            if (-not $hit) {
+                $cTok = Get-TURCTokens $c.Name
+                foreach ($t in $chTok) { if ($cTok -contains $t -and $t.Length -ge 5) { $hit = $true; break } }
+            }
+            if ($hit) { $why += ("Windows recorded '{0}' slowing {1} {2} times (total {3:N0} s, first {4})" -f $c.Name, ($c.Phases -join '/'), $c.Count, $c.DegSec, $c.First.ToString('yyyy-MM-dd')) }
+        }
+        foreach ($l in $live) {
+            $lb = Get-TURCExeBase $l.Name; if (-not $lb) { $lb = ([string]$l.Name).ToLower() }
+            if ($lb.Length -ge 4 -and $ch.Match -match [regex]::Escape($lb)) { $why += ("it is one of the heaviest programs running right now: {0} ({1})" -f $l.Name, $l.Detail) }
+        }
+        if ($why.Count -gt 0) {
+            $suspects.Add([pscustomobject]@{ Change = $ch; Why = (@($why | Select-Object -Unique) -join '; ') })
+            & $addEv $ch.Date 'PRIME SUSPECT' $ch.Item (@($why | Select-Object -Unique) -join '; ')
+        }
+    }
+
+    # ------------------------------------------------------------------
+    # 7. Automatic safe fixes
+    # ------------------------------------------------------------------
+    $sa = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved'
+    $offBytes = [byte[]](3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    $targets = New-Object System.Collections.Generic.List[object]
+    foreach ($s in $suspects) { $targets.Add([pscustomobject]@{ Name = $s.Change.Item; Exe = $s.Change.Exe; Path = (Get-TURCExePath ($s.Change.Detail -replace '^.*?([A-Za-z]:\\\S+\.exe).*$', '$1')); Reason = "PRIME SUSPECT: $($s.Why)" }) }
+    foreach ($c in @($topCulprits | Where-Object { $_.Kind -in 'app', 'service' -and ($_.DegSec -ge 10 -or $_.Count -ge 3) } | Select-Object -First 5)) {
+        $b = Get-TURCExeBase $c.FileName; if (-not $b) { $b = Get-TURCExeBase $c.Path }
+        $targets.Add([pscustomobject]@{ Name = $c.Name; Exe = $b; Path = $c.Path; Reason = ("Windows recorded it slowing start-up {0} times, {1:N0} s in total" -f $c.Count, $c.DegSec) })
+    }
+    $done = @{}
+    try {
+        $startupItems = @()
+        foreach ($src in @(
+            @{ Run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'; Appr = "HKCU:\$sa\Run"; Bk = "HKCU\$sa" },
+            @{ Run = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'; Appr = "HKLM:\$sa\Run"; Bk = "HKLM\$sa" },
+            @{ Run = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'; Appr = "HKLM:\$sa\Run32"; Bk = "HKLM\$sa" })) {
+            try { $key = Get-Item -LiteralPath $src.Run -ErrorAction Stop } catch { continue }
+            foreach ($n in $key.GetValueNames()) { if ($n) { $cmd = [string]$key.GetValue($n); $startupItems += [pscustomobject]@{ Name = $n; Cmd = $cmd; Exe = (Get-TURCExeBase $cmd); Path = (Get-TURCExePath $cmd); Appr = $src.Appr; Bk = $src.Bk } } }
+        }
+        $shell = $null; try { $shell = New-Object -ComObject WScript.Shell } catch {}
+        foreach ($f in @(@{ Dir = [Environment]::GetFolderPath('Startup'); Appr = "HKCU:\$sa\StartupFolder"; Bk = "HKCU\$sa" }, @{ Dir = [Environment]::GetFolderPath('CommonStartup'); Appr = "HKLM:\$sa\StartupFolder"; Bk = "HKLM\$sa" })) {
+            if (-not $f.Dir -or -not (Test-Path -LiteralPath $f.Dir)) { continue }
+            foreach ($file in @(Get-ChildItem -LiteralPath $f.Dir -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' })) {
+                $tgt = $file.FullName; if ($shell -and $file.Extension -eq '.lnk') { try { $tgt = $shell.CreateShortcut($file.FullName).TargetPath } catch {} }
+                $startupItems += [pscustomobject]@{ Name = $file.Name; Cmd = $tgt; Exe = (Get-TURCExeBase $tgt); Path = $tgt; Appr = $f.Appr; Bk = $f.Bk }
+            }
+        }
+        $services = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue)
+        foreach ($t in $targets) {
+            if (-not $t.Exe -or $t.Exe.Length -lt 3 -or $done.ContainsKey($t.Exe)) { continue }
+            $done[$t.Exe] = $true
+            foreach ($si in @($startupItems | Where-Object { $_.Exe -eq $t.Exe })) {
+                if (-not (Test-TURCSafeToTouch "$($si.Name) $($t.Name)" $si.Path)) { $notes.Add("Left startup item '$($si.Name)' alone (Microsoft, driver utility or security software)."); continue }
+                $enabled = $true
+                try { $v = (Get-ItemProperty -Path $si.Appr -Name $si.Name -ErrorAction Stop).($si.Name); if ($v -is [byte[]] -and $v.Length -gt 0 -and ($v[0] -band 1)) { $enabled = $false } } catch {}
+                if (-not $enabled) { continue }
+                Backup-RegKey $si.Bk
+                Set-Reg $si.Appr $si.Name $offBytes 'Binary'
+                $msg = "Stopped '$($si.Name)' from starting with Windows ($($t.Reason))."
+                $fixed.Add($msg); Add-Action $msg
+                Add-Undo "To turn '$($si.Name)' back on at start-up: Task Manager > Startup apps > right-click '$($si.Name)' > Enable."
+                & $addEv $now 'Fix: startup disabled' $si.Name $t.Reason
+            }
+            foreach ($sv in @($services | Where-Object { (Get-TURCExeBase ([string]$_.PathName)) -eq $t.Exe -and $_.StartMode -eq 'Auto' })) {
+                if (-not (Test-TURCSafeToTouch "$($sv.Name) $($sv.DisplayName) $($t.Name)" (Get-TURCExePath ([string]$sv.PathName)))) { $notes.Add("Left service '$($sv.DisplayName)' alone (Microsoft, driver or security software)."); continue }
+                try {
+                    Backup-RegKey "HKLM\SYSTEM\CurrentControlSet\Services\$($sv.Name)"
+                    Set-Service -Name $sv.Name -StartupType Manual -ErrorAction Stop
+                    $msg = "Set service '$($sv.DisplayName)' to start only when needed (was Automatic) - $($t.Reason)."
+                    $fixed.Add($msg); Add-Action $msg
+                    Add-Undo "Service '$($sv.DisplayName)' was Automatic. To undo: open services.msc, double-click it, Startup type = Automatic. Or run as admin: sc config `"$($sv.Name)`" start= auto"
+                    & $addEv $now 'Fix: service set to Manual' $sv.Name "old StartMode Auto; $($t.Reason)"
+                } catch { $notes.Add("Could not change service '$($sv.Name)': $($_.Exception.Message)") }
+            }
+        }
+        # Suspicious unsigned scheduled tasks (AppData/Temp/ProgramData root) that are new or linked to evidence
+        $scans = 0
+        foreach ($st in $susTasks) {
+            if ($st.Sig -eq 'Valid' -or $st.Sig -eq 'n/a' -or $st.Sig -eq 'file missing') { continue }
+            if ($st.State -eq 'Disabled') { continue }
+            $linked = ($st.Date -and $st.Date -ge $since) -or ($targets | Where-Object { $_.Exe -and $_.Exe -eq (Get-TURCExeBase $st.Exe) })
+            if (-not $linked) { continue }
+            if (-not (Test-TURCSafeToTouch $st.Name $st.Exe)) { continue }
+            try {
+                $xmlFile = Join-Path $TU_Backup (("task_" + ($st.Name -replace '[\\/:*?"<>| ]', '_')) + '.xml')
+                try { Export-ScheduledTask -TaskName $st.Task.TaskName -TaskPath $st.Task.TaskPath -ErrorAction Stop | Out-File -FilePath $xmlFile -Encoding Unicode } catch {}
+                Disable-ScheduledTask -TaskName $st.Task.TaskName -TaskPath $st.Task.TaskPath -ErrorAction Stop | Out-Null
+                $msg = "Turned off suspicious scheduled task '$($st.Name)' (runs unsigned program $($st.Exe) from a temporary/user folder)."
+                $fixed.Add($msg); Add-Action $msg
+                Add-Undo "To turn task '$($st.Name)' back on: Task Scheduler > find it > right-click > Enable (backup: $xmlFile)."
+                & $addEv $now 'Fix: task disabled' $st.Name "unsigned ($($st.Sig)) $($st.Exe)"
+            } catch { $notes.Add("Could not disable task '$($st.Name)': $($_.Exception.Message)") }
+            $mp = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+            if ($scans -lt 3 -and (Test-Path -LiteralPath $mp) -and (Test-Path -LiteralPath $st.Exe)) {
+                $scans++
+                $rc = Invoke-Exe $mp ("-Scan -ScanType 3 -File `"" + $st.Exe + "`"") 10
+                $res = 'no threat found'; if ($rc -eq 2) { $res = 'THREAT FOUND and handled by Microsoft Defender' } elseif ($rc -ne 0) { $res = "scan result code $rc" }
+                $fixed.Add("Microsoft Defender scanned $($st.Exe): $res.")
+                & $addEv $now 'Defender scan' $st.Exe $res
+                if ($rc -eq 2) { Add-Finding "Microsoft Defender found a threat in $($st.Exe) (run by scheduled task '$($st.Name)'). It was handled; run a full scan in Windows Security to be sure." }
+            }
+        }
+    } catch { Write-TU "Automatic fixes stopped early: $($_.Exception.Message)" 'DarkYellow' }
+
+    # ------------------------------------------------------------------
+    # Evidence-based bottleneck entries
+    # ------------------------------------------------------------------
+    try {
+        if ($diskRecent.Count -gt 0) {
+            $byType = ($diskRecent | Group-Object What | ForEach-Object { "$($_.Count)x $($_.Name)" }) -join ', '
+            $bnNew.Add(@{ Score = 100; Title = 'The drive is having read/write errors';
+                Explain = ("PROOF: Windows logged {0} drive errors in the last 60 days ({1}); first {2}, last {3}. Every error makes Windows wait and retry, which freezes games and the browser, and it usually gets worse until the drive fails." -f $diskRecent.Count, $byType, ($diskRecent | Sort-Object Date | Select-Object -First 1).Date.ToString('yyyy-MM-dd'), ($diskRecent | Sort-Object Date | Select-Object -Last 1).Date.ToString('yyyy-MM-dd'));
+                Fix = 'Back up photos, documents and game saves NOW (OneDrive or a USB drive), then replace the drive with a new SSD and reinstall/clone Windows.'; Cost = '$30-60 for a new SSD' })
+        }
+        $wTxt = 'speed level not stated in the log'; if ($thrWorst -ne $null) { $wTxt = "down to $thrWorst% speed" }
+        if ($thr30 -gt 0 -and (($thrWorst -ne $null -and $thrWorst -lt 70) -or ($thrWorst -eq $null -and $thrSec30 -ge 600))) {
+            $bnNew.Add(@{ Score = 90; Title = 'The processor is being slowed down by the laptop itself';
+                Explain = ("PROOF: Windows recorded the CPU being slowed by firmware {0} times in the last 30 days ({1}, about {2:N0} minutes in total; {3} times in 6 months). This is the laptop's own firmware (BIOS) limiting speed - usually heat, a weak/wrong charger or a worn battery." -f $thr30, $wTxt, ($thrSec30 / 60), $thr180);
+                Fix = 'Clean the fans/vents (compressed air), use the original charger, set Power mode to Best performance, update the BIOS from the laptop maker''s site, and check the battery report.'; Cost = 'Free - $20' })
+        }
+        $topS = @($suspects | Select-Object -First 3)
+        foreach ($s in $topS) {
+            $ch = $s.Change
+            $fx = 'It has been limited automatically where safe (see WHAT WE FIXED). If still slow, uninstall it in Settings > Apps > Installed apps.'
+            if ($ch.Kind -eq 'Windows update') { $fx = "Settings > Windows Update > Update history > Uninstall updates > pick $($ch.Detail -replace '^.*(KB\d+).*$','$1') (installed $($ch.Date.ToString('yyyy-MM-dd'))) > Uninstall, then restart and test." }
+            elseif ($ch.Kind -like 'Driver*' -or $ch.Kind -like 'New device*') { $fx = "Device Manager > find the device using '$($ch.Item)' > Properties > Driver > Roll Back Driver (installed $($ch.Date.ToString('yyyy-MM-dd'))), or install the laptop maker's version." }
+            elseif ($ch.Kind -eq 'Windows feature upgrade') { $fx = 'Install the latest drivers (graphics, chipset) from the laptop maker for this Windows version. Going back to the old version is only possible within 10 days (Settings > System > Recovery).' }
+            $bnNew.Add(@{ Score = 80; Title = ("Prime suspect: {0} ({1} on {2})" -f $ch.Item, $ch.Kind.ToLower(), $ch.Date.ToString('yyyy-MM-dd'));
+                Explain = ("PROOF: it changed within 3 weeks of when the slowdown started ({0}) AND {1}." -f $cpDate.ToString('yyyy-MM-dd'), $s.Why); Fix = $fx; Cost = 'Free' })
+        }
+        $bigC = @($topCulprits | Where-Object { $_.DegSec -ge 20 } | Select-Object -First 2)
+        foreach ($c in $bigC) {
+            if (@($topS | Where-Object { $_.Why -match [regex]::Escape($c.Name) }).Count -gt 0) { continue }
+            $fx = 'If it is a program you do not need, uninstall it in Settings > Apps > Installed apps; if it is needed, update it from its maker.'
+            if ($c.Kind -eq 'driver' -or $c.Kind -eq 'device') { $fx = "Update this driver from the laptop maker's support page (or Device Manager > Roll Back Driver if it started after a driver update)." }
+            $bnNew.Add(@{ Score = 60; Title = ("Windows names '{0}' as slowing the laptop" -f $c.Name);
+                Explain = ("PROOF: Windows' own performance monitor blamed this {0} {1} times since {2}, adding about {3:N0} seconds of delay in total ({4})." -f $c.Kind, $c.Count, $c.First.ToString('yyyy-MM-dd'), $c.DegSec, ($c.Phases -join '/')); Fix = $fx; Cost = 'Free' })
+        }
+        $gpuN = $tdr.Count + $lke.Count
+        $gpu30 = @($tdr | Where-Object { $_.TimeCreated -ge $since30 }).Count + @($lke | Where-Object { $_.Date -ge $since30 }).Count
+        if ($gpu30 -ge 2) {
+            $bnNew.Add(@{ Score = 70; Title = 'The graphics driver keeps crashing and restarting';
+                Explain = ("PROOF: Windows recorded {0} graphics driver resets/hangs in the last 30 days ({1} in 6 months). Each one freezes the screen and games stutter or crash." -f $gpu30, $gpuN);
+                Fix = 'Install the newest graphics driver from the laptop maker or Intel/AMD/NVIDIA (or Device Manager > Display adapters > Roll Back Driver if it started after an update).'; Cost = 'Free' })
+        }
+        if ($osUpgrade -and $osUpgrade.Date -ge $winFrom -and $osUpgrade.Date -le $winTo -and @($topS | Where-Object { $_.Change.Kind -eq 'Windows feature upgrade' }).Count -eq 0) {
+            $bnNew.Add(@{ Score = 55; Title = ("Windows was upgraded to version {0} right when it got slow" -f $osUpgrade.To);
+                Explain = ("PROOF: the current Windows version was installed on {0} (from {1}); the slowdown started around {2}. Big version upgrades often need new drivers." -f $osUpgrade.Date.ToString('yyyy-MM-dd'), $(if ($osUpgrade.From) { $osUpgrade.From } else { 'an older version' }), $cpDate.ToString('yyyy-MM-dd'));
+                Fix = 'Install the latest chipset, graphics and storage drivers from the laptop maker''s support page for this Windows version.'; Cost = 'Free' })
+        }
+        if ($whea.Count -gt 0) {
+            $bnNew.Add(@{ Score = 65; Title = 'Windows recorded hardware errors';
+                Explain = ("PROOF: {0} WHEA hardware error reports in 6 months (last {1}). These come from the processor, memory or PCIe devices reporting faults." -f $whea.Count, ($whea | Sort-Object TimeCreated | Select-Object -Last 1).TimeCreated.ToString('yyyy-MM-dd'));
+                Fix = 'Update the BIOS and chipset drivers; run Windows Memory Diagnostic (search for it in Start). If errors continue, get the laptop checked.'; Cost = 'Free' })
+        }
+    } catch {}
+
+    # ------------------------------------------------------------------
+    # 8. Report text, bottlenecks, CSV
+    # ------------------------------------------------------------------
+    $L = New-Object System.Collections.Generic.List[string]
+    $L.Add('ROOT-CAUSE INVESTIGATION (from Windows'' own records, last 6 months)')
+    $L.Add('')
+    $L.Add('WHEN DID IT GET SLOW?')
+    $L.Add('  Month    Start-up avg  (starts)  Shutdown  Crashes/hangs  Throttle  Disk errs  GPU resets')
+    foreach ($r in $monthRows) {
+        $b = '   -   '; if ($r.BootAvg -ne $null) { $b = ("{0,6:N1} s" -f $r.BootAvg) }
+        $s = '   -  '; if ($r.ShutAvg -ne $null) { $s = ("{0,5:N1} s" -f $r.ShutAvg) }
+        $L.Add(("  {0}  {1}     ({2,3})    {3}  {4,8}       {5,6}    {6,6}     {7,6}" -f $r.Month, $b, $r.Boots, $s, $r.Problems, $r.Throttle, $r.Disk, $r.Gpu))
+    }
+    if (-not $perfLogOk) { $L.Add('  (Windows'' start-up timing log is empty or turned off on this PC, so start-up times are not available.)') }
+    $L.Add('  Change point: ' + $cpWhy)
+    $L.Add('')
+    $L.Add(("WHAT CHANGED AROUND THEN ({0} to {1})" -f $winFrom.ToString('yyyy-MM-dd'), $winTo.ToString('yyyy-MM-dd')))
+    if ($inWindow.Count -eq 0) { $L.Add('  Nothing recorded in this window.') }
+    $shown = 0
+    $ordered = @($inWindow | Sort-Object @{ Expression = { $n = $_; if (@($suspects | Where-Object { $_.Change -eq $n }).Count) { 0 } else { 1 } } }, Date)
+    foreach ($c in $ordered) {
+        if ($shown -ge 30) { $L.Add(("  ... and {0} more (see evidence-timeline.csv)" -f ($ordered.Count - $shown))); break }
+        $sp = @($suspects | Where-Object { $_.Change -eq $c } | Select-Object -First 1)
+        $tag = ''; if ($sp.Count) { $tag = 'PRIME SUSPECT: ' }
+        $L.Add(("  {0}  {1}{2}: {3}" -f $c.Date.ToString('yyyy-MM-dd'), $tag, $c.Kind, (Get-TURCShort $c.Item 70)))
+        if ($sp.Count) { $L.Add('      evidence: ' + (Get-TURCShort $sp[0].Why 160)) }
+        $shown++
+    }
+    $L.Add(("  (Total changes recorded in 6 months: {0}. Full list with raw evidence: {1})" -f $changes.Count, (Join-Path $TU_Root 'evidence-timeline.csv')))
+    $L.Add('')
+    $L.Add('WINDOWS SLOWDOWN RECORDS (programs/drivers Windows itself blamed for slow start-up/shutdown/resume)')
+    if ($topCulprits.Count -eq 0) { $L.Add('  None recorded.') }
+    foreach ($c in @($topCulprits | Select-Object -First 8)) {
+        $L.Add(("  {0,-34} {1,-7} {2,3}x  {3,6:N0} s total  first {4}  ({5})" -f (Get-TURCShort $c.Name 34), $c.Kind, $c.Count, $c.DegSec, $c.First.ToString('yyyy-MM-dd'), ($c.Phases -join '/')))
+    }
+    $topRel = @($relByProd.Values | Sort-Object Count -Descending | Select-Object -First 5)
+    if ($topRel.Count) {
+        $L.Add('  Most frequent problems in Reliability Monitor:')
+        foreach ($r in $topRel) { $L.Add(("    {0,3}x {1} - {2} (first {3})" -f $r.Count, $r.Type, $r.Product, $r.First.ToString('yyyy-MM-dd'))) }
+    }
+    $L.Add('')
+    $L.Add('HARDWARE EVIDENCE')
+    if ($thr30 -gt 0) {
+        $w = 'speed level not stated'; if ($thrWorst -ne $null) { $w = "down to $thrWorst% speed" }
+        $L.Add(("  Throttling: Windows recorded the CPU being slowed by firmware {0} times in the last 30 days ({1}, {2:N0} min in total); {3} times in 6 months." -f $thr30, $w, ($thrSec30 / 60), $thr180))
+        if ($thrWorst -ne $null -and $thrWorst -ge 70) { $L.Add('    Mild (70% or more of full speed) - not enough on its own to explain a big slowdown.') }
+        elseif ($thrWorst -eq $null -and $thrSec30 -lt 600) { $L.Add('    Short (under 10 minutes in total) - not enough on its own to explain a big slowdown.') }
+    } elseif ($thr180 -gt 0) {
+        $L.Add(("  Throttling: none in the last 30 days ({0} older records in 6 months). Firmware throttling is NOT the current cause." -f $thr180))
+    } elseif (-not $sysOk) {
+        $L.Add('  Throttling: could not read the System event log, so throttling cannot be proven either way.')
+    } else {
+        $L.Add('  Throttling: No firmware throttling recorded - overheating is NOT the cause (Windows logs event 37 whenever firmware limits the CPU; there are none).')
+    }
+    if ($diskErr.Count -eq 0) { $L.Add('  Drive: no read/write errors, resets or file system corruption recorded in 6 months.') }
+    else { $L.Add(("  Drive: {0} errors in 6 months, {1} in the last 60 days: {2}" -f $diskErr.Count, $diskRecent.Count, (($diskErr | Group-Object What | ForEach-Object { "$($_.Count)x $($_.Name)" }) -join ', '))) }
+    if (($tdr.Count + $lke.Count) -eq 0) { $L.Add('  Graphics: no graphics driver resets or hardware hangs recorded.') }
+    else { $L.Add(("  Graphics: {0} driver resets (event 4101) and {1} LiveKernelEvents (codes {2}) in 6 months." -f $tdr.Count, $lke.Count, ((@($lke | ForEach-Object { $_.Code }) | Select-Object -Unique) -join ','))) }
+    if ($kp41.Count -eq 0) { $L.Add('  Power: no unexpected shutdowns recorded.') } else { $L.Add(("  Power: {0} unexpected shutdowns/forced power-offs (Kernel-Power 41), last {1}." -f $kp41.Count, ($kp41 | Sort-Object TimeCreated | Select-Object -Last 1).TimeCreated.ToString('yyyy-MM-dd'))) }
+    if ($whea.Count -eq 0) { $L.Add('  Hardware errors (WHEA): none recorded.') } else { $L.Add(("  Hardware errors (WHEA): {0} recorded." -f $whea.Count)) }
+    if ($susTasks.Count) { $L.Add(("  Suspicious scheduled tasks (run from AppData/Temp/ProgramData): {0}: {1}" -f $susTasks.Count, (Get-TURCShort ((@($susTasks | ForEach-Object { "$($_.Name) [$($_.Sig)]" })) -join ', ') 200))) }
+    $L.Add('')
+    $L.Add('WHAT WE FIXED AUTOMATICALLY')
+    if ($fixed.Count -eq 0) { $L.Add('  Nothing needed changing automatically (no safe third-party suspect found).') }
+    foreach ($f in $fixed) { $L.Add('  - ' + (Get-TURCShort $f 200)) }
+    foreach ($n in @($notes | Select-Object -First 5)) { $L.Add('  note: ' + (Get-TURCShort $n 160)) }
+
+    $lines = @($L | Select-Object -First 119 | ForEach-Object { ([string]$_ -replace '[^\x20-\x7E]', '?').TrimEnd() })
+    if ($L.Count -gt 119) { $lines += '  ... (trimmed; see evidence-timeline.csv)' }
+    $TU_Info.TimelineText = ($lines -join "`r`n")
+
+    try {
+        $existing = @()
+        if ($TU_Info.ContainsKey('Bottlenecks') -and $TU_Info.Bottlenecks) {
+            $existing = @($TU_Info.Bottlenecks | Where-Object { $_ -and $_.Title -ne 'No hardware bottleneck found' })
+        }
+        $newBn = @()
+        foreach ($b in @($bnNew | Sort-Object { $_.Score } -Descending | Select-Object -First 5)) {
+            $newBn += @{ Title = (ConvertTo-TURCAscii $b.Title); Explain = (ConvertTo-TURCAscii $b.Explain); Fix = (ConvertTo-TURCAscii $b.Fix); Cost = (ConvertTo-TURCAscii $b.Cost) }
+            Add-Finding ("PROVEN: {0}. {1} What to do: {2}" -f (ConvertTo-TURCAscii $b.Title), (ConvertTo-TURCAscii $b.Explain), (ConvertTo-TURCAscii $b.Fix))
+        }
+        if ($newBn.Count -eq 0 -and $existing.Count -eq 0 -and $TU_Info.Bottlenecks) { $existing = @($TU_Info.Bottlenecks) }
+        $TU_Info.Bottlenecks = @($newBn + $existing)
+    } catch {}
+
+    try {
+        if (-not (Test-Path -LiteralPath $TU_Root)) { New-Item -ItemType Directory -Path $TU_Root -Force | Out-Null }
+        $ev | Sort-Object Date | Export-Csv -Path (Join-Path $TU_Root 'evidence-timeline.csv') -NoTypeInformation -Encoding ASCII
+    } catch { Write-TU "Could not save the evidence file: $($_.Exception.Message)" 'DarkYellow' }
+
+    foreach ($ln in $lines) { Write-TU $ln 'White' }
+    Write-TU ("Root-cause investigation finished in {0:N0} s ({1} evidence records, {2} prime suspect(s))." -f $sw.Elapsed.TotalSeconds, $ev.Count, $suspects.Count) 'Cyan'
+}
+
+function Get-RootCauseReportText {
+    if ($TU_Info -and $TU_Info.ContainsKey('TimelineText') -and $TU_Info.TimelineText) { return [string]$TU_Info.TimelineText }
+    return ''
+}
+# ============================================================================
+#  17-live-profiler: WATCH the laptop at rest and find what is really eating it
+#  (per-process CPU / GPU / disk / memory over ~90 s, driver DPC time, broken
+#  graphics driver, power caps, browser acceleration, crypto-miner heuristics).
+#  Runs right after Invoke-BottleneckTest, BEFORE any clean-up, at idle.
+#  Adds evidence-based entries to $TU_Info.Bottlenecks, fills
+#  $TU_Info.LiveTopProcesses / $TU_Info.LiveProfileText and fixes safe things.
+# ============================================================================
+
+function ConvertTo-TULpAscii([string]$Text) {
+    if ($null -eq $Text) { return '' }
+    return ($Text -replace '[^\x09\x0A\x0D\x20-\x7E]', '?')
+}
+
+function Test-TULpContains([string]$Haystack, [string]$Needle) {
+    if ([string]::IsNullOrEmpty($Haystack) -or [string]::IsNullOrEmpty($Needle)) { return $false }
+    return ($Haystack.IndexOf($Needle, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+}
+
+# True if a file sits where real programs rarely live but malware loves to: AppData, Temp, Public, ProgramData root.
+function Test-TULpSuspiciousLocation([string]$Path) {
+    if (-not $Path) { return $false }
+    $p = $Path.ToLowerInvariant()
+    if ($p -match '\\users\\[^\\]+\\appdata\\') { return $true }
+    if ($p -match '\\users\\public\\') { return $true }
+    if ($p -match '\\windows\\temp\\') { return $true }
+    if ($p -match '^[a-z]:\\programdata\\([^\\]+\\)?[^\\]+$') { return $true }
+    if ($p -match '^[a-z]:\\\$recycle\.bin\\') { return $true }
+    try {
+        $t = [IO.Path]::GetFullPath($env:TEMP).ToLowerInvariant().TrimEnd('\')
+        if ($t -and $p.StartsWith($t + '\')) { return $true }
+    } catch {}
+    return $false
+}
+
+# Run powercfg /query and return @{AC=int;DC=int} (last two hex values in the output), or $null.
+function Get-TULpPowerSetting([string]$Sub, [string]$Setting) {
+    try {
+        $out = @(& powercfg.exe /query SCHEME_CURRENT $Sub $Setting 2>$null)
+        $vals = @()
+        foreach ($line in $out) {
+            if ([string]$line -match ':\s*0x([0-9a-fA-F]+)\s*$') { $vals += [Convert]::ToInt32($Matches[1], 16) }
+        }
+        if ($vals.Count -ge 2) { return @{ AC = $vals[$vals.Count - 2]; DC = $vals[$vals.Count - 1] } }
+    } catch {}
+    return $null
+}
+
+# Remove auto-start entries (Run keys, Startup folder, scheduled tasks, services) that launch $Path. Backs up first.
+function Remove-TULpPersistence([string]$Path, [string]$QDir) {
+    $done = @()
+    if (-not $Path) { return $done }
+    $runKeys = @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Run', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce',
+                 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce',
+                 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce',
+                 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run')
+    foreach ($k in $runKeys) {
+        try {
+            if (-not (Test-Path $k)) { continue }
+            $props = Get-ItemProperty -Path $k -ErrorAction Stop
+            foreach ($pr in $props.PSObject.Properties) {
+                if ($pr.Name -like 'PS*') { continue }
+                if (Test-TULpContains ([string]$pr.Value) $Path) {
+                    Backup-RegKey ($k -replace ':', '')
+                    Remove-ItemProperty -Path $k -Name $pr.Name -Force -ErrorAction Stop
+                    $done += "removed auto-start registry entry '$($pr.Name)' from $k"
+                    Add-Undo "To restore the auto-start entry '$($pr.Name)', double-click the .reg backup of '$k' in $TU_Backup (only if you are sure it is not malware)."
+                }
+            }
+        } catch {}
+    }
+    # Startup folders
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $folders = @((Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'), (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\StartUp'))
+        foreach ($f in $folders) {
+            if (-not (Test-Path -LiteralPath $f)) { continue }
+            foreach ($item in @(Get-ChildItem -LiteralPath $f -Force -File -ErrorAction SilentlyContinue)) {
+                $hit = $false
+                try {
+                    if ($item.Extension -eq '.lnk') { $lnk = $shell.CreateShortcut($item.FullName); $hit = (Test-TULpContains ([string]$lnk.TargetPath + ' ' + [string]$lnk.Arguments) $Path) }
+                    elseif ($item.Length -lt 1MB) { $hit = (Test-TULpContains ([IO.File]::ReadAllText($item.FullName)) $Path) }
+                    if ($item.FullName -eq $Path) { $hit = $true }
+                } catch {}
+                if ($hit) {
+                    try {
+                        $dest = Join-Path $QDir ($item.Name + '.quarantined')
+                        Move-Item -LiteralPath $item.FullName -Destination $dest -Force -ErrorAction Stop
+                        $done += "moved startup item '$($item.FullName)' to quarantine"
+                        Add-Undo "Startup item '$($item.FullName)' was moved to '$dest'. Rename it back and move it to the Startup folder to restore."
+                    } catch {}
+                }
+            }
+        }
+    } catch {}
+    # Scheduled tasks
+    try {
+        foreach ($t in @(Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+            $hit = $false
+            foreach ($a in @($t.Actions)) { if ((Test-TULpContains ([string]$a.Execute) $Path) -or (Test-TULpContains ([string]$a.Arguments) $Path)) { $hit = $true } }
+            if (-not $hit) { continue }
+            try {
+                $xml = Join-Path $TU_Backup ((('Task_' + $t.TaskPath + $t.TaskName) -replace '[\\/:*?"<>| ]', '_') + '.xml')
+                Export-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -ErrorAction Stop | Out-File -FilePath $xml -Encoding Unicode
+                Unregister-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -Confirm:$false -ErrorAction Stop
+                $done += "removed scheduled task '$($t.TaskPath)$($t.TaskName)' (saved to $xml)"
+                Add-Undo "Scheduled task '$($t.TaskPath)$($t.TaskName)' was removed. Restore with: schtasks /create /xml `"$xml`" /tn `"$($t.TaskPath)$($t.TaskName)`""
+            } catch {}
+        }
+    } catch {}
+    # Services
+    try {
+        foreach ($s in @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { Test-TULpContains ([string]$_.PathName) $Path })) {
+            try {
+                Backup-RegKey ("HKLM\SYSTEM\CurrentControlSet\Services\" + $s.Name)
+                Stop-Service -Name $s.Name -Force -ErrorAction SilentlyContinue
+                Set-Service -Name $s.Name -StartupType Disabled -ErrorAction Stop
+                $done += "disabled service '$($s.Name)' ($($s.StartMode) before)"
+                Add-Undo "Service '$($s.Name)' was disabled. To restore: Set-Service '$($s.Name)' -StartupType $($s.StartMode) (or import the .reg backup in $TU_Backup)."
+            } catch {}
+        }
+    } catch {}
+    return $done
+}
+
+function Invoke-LiveProfiler {
+    $TU_Info.LiveTopProcesses = @()
+    $TU_Info.LiveProfileText = ''
+    $problems = New-Object System.Collections.Generic.List[string]
+    $fixed    = New-Object System.Collections.Generic.List[string]
+    $newBn    = New-Object System.Collections.Generic.List[object]
+    $M = @{}
+    $TU_Info.LiveMeasurements = $M
+    function _lpbn([int]$Score, [string]$Title, [string]$Explain, [string]$Fix, [string]$Cost) {
+        $newBn.Add(@{ Score = $Score; Title = $Title; Explain = $Explain; Fix = $Fix; Cost = $Cost })
+    }
+
+    $short = [bool]($Global:TU_MaxTimeoutMin -and $Global:TU_MaxTimeoutMin -gt 0)
+    $duration = 90; if ($short) { $duration = 20 }
+    $interval = 3
+    $logical = [Environment]::ProcessorCount
+    try { $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop; if ($cs.NumberOfLogicalProcessors -gt 0) { $logical = [int]$cs.NumberOfLogicalProcessors } } catch {}
+    if ($logical -lt 1) { $logical = 1 }
+    $M.LogicalCPUs = $logical
+    $M.Seconds = $duration
+
+    # ---- exclusions: ourselves and our parent (GUI / launcher) ----
+    $exclPids = @{}
+    $exclPids[[int]$PID] = $true
+    try {
+        $me = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop
+        if ($me.ParentProcessId) { $exclPids[[int]$me.ParentProcessId] = $true }
+    } catch {}
+
+    # ---- PID -> process info (snapshot at start; refreshed at end) ----
+    $pidInfo = @{}
+    $snap = {
+        try {
+            foreach ($p in @(Get-CimInstance Win32_Process -Property ProcessId, Name, ExecutablePath, CommandLine, ParentProcessId -ErrorAction Stop)) {
+                $pidInfo[[int]$p.ProcessId] = @{ Name = [string]$p.Name; Path = [string]$p.ExecutablePath; Cmd = [string]$p.CommandLine }
+            }
+        } catch {}
+    }
+    & $snap
+
+    # ---- 1. sampling ----
+    Write-TU ("Watching what the laptop does at rest for {0} seconds (please do not use it)..." -f $duration) 'Cyan'
+    $stats = @{}          # name -> @{ CpuSum; CpuMax; GpuSum; GpuMax; IoSum; MemMax; Pids }
+    $cpuTot = @(); $dpc = @(); $intr = @(); $diskIdle = @()
+    $samples = 0
+    $pidCpu = @{}
+    $gpuOk = $true
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $duration) {
+        $t0 = $sw.Elapsed.TotalSeconds
+        try {
+            $rows = @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Property Name, IDProcess, PercentProcessorTime, IODataBytesPersec, WorkingSetPrivate -ErrorAction Stop)
+            $gpuByPid = @{}
+            if ($gpuOk) {
+                try {
+                    $g0 = $sw.Elapsed.TotalSeconds
+                    foreach ($e in @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -Property Name, UtilizationPercentage -ErrorAction Stop)) {
+                        if ([string]$e.Name -match '^pid_(\d+)_.*engtype_(.+)$') {
+                            $gp = [int]$Matches[1]; $et = $Matches[2]
+                            if (-not $gpuByPid.ContainsKey($gp)) { $gpuByPid[$gp] = @{} }
+                            $cur = 0; if ($gpuByPid[$gp].ContainsKey($et)) { $cur = $gpuByPid[$gp][$et] }
+                            $gpuByPid[$gp][$et] = $cur + [double]$e.UtilizationPercentage
+                        }
+                    }
+                    if (($sw.Elapsed.TotalSeconds - $g0) -gt 2.5) { $gpuOk = $false }
+                } catch { $gpuOk = $false }
+            }
+            $perName = @{}
+            foreach ($r in $rows) {
+                $n = [string]$r.Name
+                if ($n -eq '_Total' -or $n -eq 'Idle') { continue }
+                $id = [int]$r.IDProcess
+                if ($exclPids.ContainsKey($id)) { continue }
+                $base = $n -replace '#\d+$', ''
+                if (-not $perName.ContainsKey($base)) { $perName[$base] = @{ Cpu = 0.0; Io = 0.0; Mem = 0.0; Gpu = 0.0; Pids = @() } }
+                $x = $perName[$base]
+                $x.Cpu += [double]$r.PercentProcessorTime / $logical
+                $x.Io  += [double]$r.IODataBytesPersec / 1MB
+                $x.Mem += [double]$r.WorkingSetPrivate / 1MB
+                if ($gpuByPid.ContainsKey($id)) {
+                    $gm = 0.0; foreach ($v in $gpuByPid[$id].Values) { if ($v -gt $gm) { $gm = $v } }
+                    $x.Gpu += $gm
+                }
+                $x.Pids += $id
+                if (-not $pidCpu.ContainsKey($id)) { $pidCpu[$id] = 0.0 }
+                $pidCpu[$id] += [double]$r.PercentProcessorTime / $logical
+            }
+            foreach ($k in $perName.Keys) {
+                $x = $perName[$k]
+                if (-not $stats.ContainsKey($k)) { $stats[$k] = @{ CpuSum = 0.0; CpuMax = 0.0; GpuSum = 0.0; GpuMax = 0.0; IoSum = 0.0; MemMax = 0.0; Pids = @{} } }
+                $s = $stats[$k]
+                $g = [math]::Min(100.0, $x.Gpu)
+                $s.CpuSum += $x.Cpu; if ($x.Cpu -gt $s.CpuMax) { $s.CpuMax = $x.Cpu }
+                $s.GpuSum += $g;     if ($g -gt $s.GpuMax) { $s.GpuMax = $g }
+                $s.IoSum  += $x.Io
+                if ($x.Mem -gt $s.MemMax) { $s.MemMax = $x.Mem }
+                foreach ($id in $x.Pids) { $s.Pids[$id] = $true }
+            }
+            $samples++
+        } catch { Write-TU "Process sample failed: $($_.Exception.Message)" 'DarkGray' }
+        try {
+            $pi = Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation -Filter "Name='_Total'" -ErrorAction Stop | Select-Object -First 1
+            if ($pi) { $cpuTot += [double]$pi.PercentProcessorTime; $dpc += [double]$pi.PercentDPCTime; $intr += [double]$pi.PercentInterruptTime }
+        } catch {
+            try { $po = Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction Stop; $cpuTot += [double]$po.PercentProcessorTime; $dpc += [double]$po.PercentDPCTime; $intr += [double]$po.PercentInterruptTime } catch {}
+        }
+        try {
+            $pd = Get-CimInstance Win32_PerfFormattedData_PerfDisk_PhysicalDisk -Filter "Name='_Total'" -ErrorAction Stop | Select-Object -First 1
+            if ($pd) { $diskIdle += [math]::Min(100.0, [double]$pd.PercentIdleTime) }
+        } catch {}
+        $left = $interval - ($sw.Elapsed.TotalSeconds - $t0)
+        if ($left -gt 0) { Start-Sleep -Milliseconds ([int]($left * 1000)) }
+    }
+    & $snap
+    if ($samples -eq 0) { $samples = 1 }
+    $avg = { param($a) $b = @($a); if ($b.Count -eq 0) { return $null }; return [math]::Round((($b | Measure-Object -Average).Average), 1) }
+    $M.Samples = $samples
+    $M.IdleCpuPct = & $avg $cpuTot
+    $M.DpcPct = & $avg $dpc
+    $M.InterruptPct = & $avg $intr
+    $M.DiskIdlePct = & $avg $diskIdle
+    $M.GpuMeasured = $gpuOk
+    $M.DiskBusyPct = $null; if ($M.DiskIdlePct -ne $null) { $M.DiskBusyPct = [math]::Round(100 - $M.DiskIdlePct, 1) }
+
+    # ---- aggregate ----
+    $all = @()
+    foreach ($k in $stats.Keys) {
+        $s = $stats[$k]
+        $all += New-Object PSObject -Property @{
+            Name = $k; CpuAvg = [math]::Round($s.CpuSum / $samples, 1); CpuMax = [math]::Round($s.CpuMax, 1)
+            GpuAvg = [math]::Round($s.GpuSum / $samples, 1); GpuMax = [math]::Round($s.GpuMax, 1)
+            DiskMBs = [math]::Round($s.IoSum / $samples, 2); MemMB = [math]::Round($s.MemMax, 0)
+            Pids = @($s.Pids.Keys); Path = ''; Cmd = ''; Company = ''; Signed = $null; SignerStatus = ''; Services = ''
+        }
+    }
+    $cand = @{}
+    foreach ($x in @($all | Sort-Object CpuAvg -Descending | Select-Object -First 15)) { $cand[$x.Name] = $x }
+    foreach ($x in @($all | Sort-Object GpuAvg -Descending | Select-Object -First 5))  { $cand[$x.Name] = $x }
+    foreach ($x in @($all | Sort-Object DiskMBs -Descending | Select-Object -First 5)) { $cand[$x.Name] = $x }
+    foreach ($x in @($all | Sort-Object MemMB -Descending | Select-Object -First 8))   { $cand[$x.Name] = $x }
+
+    # ---- identify candidates: path, command line, company, signature (cached per path) ----
+    $sigCache = @{}
+    $svcByPid = @{}
+    try { foreach ($sv in @(Get-CimInstance Win32_Service -Filter "State='Running'" -ErrorAction Stop)) { $id = [int]$sv.ProcessId; if ($id -gt 0) { if (-not $svcByPid.ContainsKey($id)) { $svcByPid[$id] = @() }; $svcByPid[$id] += [string]$sv.Name } } } catch {}
+    foreach ($x in $cand.Values) {
+        try {
+            $svcs = @()
+            foreach ($id in $x.Pids) {
+                if ($pidInfo.ContainsKey([int]$id)) {
+                    $inf = $pidInfo[[int]$id]
+                    if (-not $x.Path -and $inf.Path) { $x.Path = $inf.Path }
+                    if (-not $x.Cmd -and $inf.Cmd) { $x.Cmd = $inf.Cmd }
+                }
+            }
+            # services of the busiest host process(es) of this name (e.g. which svchost is busy)
+            $byCpu = @($x.Pids | Sort-Object { $v = 0.0; if ($pidCpu.ContainsKey([int]$_)) { $v = $pidCpu[[int]$_] }; $v } -Descending)
+            $n = 0
+            foreach ($id in $byCpu) {
+                $c = 0.0; if ($pidCpu.ContainsKey([int]$id)) { $c = $pidCpu[[int]$id] / $samples }
+                if ($n -gt 0 -and $c -lt 2) { break }
+                if ($svcByPid.ContainsKey([int]$id)) { $svcs += $svcByPid[[int]$id] }
+                $n++; if ($n -ge 3) { break }
+            }
+            if ($svcs.Count -gt 0) { $x.Services = (@($svcs | Select-Object -Unique | Select-Object -First 6) -join ',') }
+            if ($x.Path -and (Test-Path -LiteralPath $x.Path)) {
+                if (-not $sigCache.ContainsKey($x.Path)) {
+                    $co = ''; $signed = $null; $st = ''
+                    try { $co = [string](Get-Item -LiteralPath $x.Path -ErrorAction Stop).VersionInfo.CompanyName } catch {}
+                    try { $sg = Get-AuthenticodeSignature -FilePath $x.Path -ErrorAction Stop; $st = [string]$sg.Status; $signed = ($sg.Status -eq 'Valid')
+                          if (-not $co -and $sg.SignerCertificate) { $co = ($sg.SignerCertificate.Subject -replace '^CN=("?)([^,"]+).*$', '$2') } } catch {}
+                    $sigCache[$x.Path] = @{ Co = $co; Signed = $signed; St = $st }
+                }
+                $c = $sigCache[$x.Path]
+                $x.Company = (ConvertTo-TULpAscii $c.Co).Trim(); $x.Signed = $c.Signed; $x.SignerStatus = $c.St
+            }
+        } catch {}
+    }
+
+    $top = @($all | Sort-Object @{ Expression = { $_.CpuAvg + $_.GpuAvg / 2 + $_.DiskMBs } } -Descending | Select-Object -First 10)
+    $TU_Info.LiveTopProcesses = @($top | ForEach-Object {
+        @{ Name = $_.Name; Path = $_.Path; CpuPct = $_.CpuAvg; MaxCpuPct = $_.CpuMax; GpuPct = $_.GpuAvg; DiskMBs = $_.DiskMBs; MemMB = $_.MemMB;
+           Company = $_.Company; Signed = $_.Signed; CommandLine = (ConvertTo-TULpAscii $_.Cmd); Services = $_.Services }
+    })
+    try {
+        $all | Sort-Object CpuAvg -Descending | Select-Object Name, CpuAvg, CpuMax, GpuAvg, GpuMax, DiskMBs, MemMB, Company, Signed, SignerStatus, Services, Path,
+            @{ n = 'PIDs'; e = { ($_.Pids -join ' ') } }, @{ n = 'CommandLine'; e = { ConvertTo-TULpAscii $_.Cmd } } |
+            Export-Csv -Path (Join-Path $TU_Root 'evidence-processes.csv') -NoTypeInformation -Encoding ASCII
+    } catch {}
+    Write-TU ("At rest: CPU {0}%, drive busy {1}%, driver interrupt time {2}% DPC + {3}% interrupts ({4} samples)" -f $M.IdleCpuPct, $M.DiskBusyPct, $M.DpcPct, $M.InterruptPct, $samples) 'White'
+    $fmtP = { param($p) $t = ("{0} ({1}% CPU avg, {2}% peak" -f $p.Name, $p.CpuAvg, $p.CpuMax); if ($p.GpuAvg -ge 5) { $t += (", {0}% GPU" -f $p.GpuAvg) }; if ($p.DiskMBs -ge 1) { $t += (", {0} MB/s disk" -f $p.DiskMBs) }; $t += (", {0} MB RAM)" -f $p.MemMB); return $t }
+
+    # ---- 2a. crypto-miner / malware heuristics ----
+    $sysNames = 'svchost|csrss|lsass|services|smss|wininit|winlogon|explorer|dwm|spoolsv|taskhostw|conhost|rundll32|dllhost|sihost|ctfmon|runtimebroker|searchindexer|audiodg|msmpeng|wmiprvse|fontdrvhost'
+    $minerName = '(?i)(xmrig|nicehash|miner|nanominer|t-rex|phoenixminer|lolminer|gminer|cpuminer|ethminer|xmr-stak|nbminer|teamredminer|srbminer)'
+    $minerCmd  = '(?i)(stratum\+(tcp|ssl|tls)|--donate-level|--coin[ =]|--algo[ =]|nicehash|[a-z0-9]pool\.[a-z]|\bpool\.[a-z]|--pool|-o\s+\S+:\d{3,5})'
+    $neverKill = '(?i)^(system|registry|memory compression|secure system|smss|csrss|wininit|winlogon|services|lsass|lsaiso|svchost|dwm|explorer|msmpeng|nissrv|searchindexer|audiodg|spoolsv|fontdrvhost|sihost|ctfmon)$'
+    $winDir = ''; try { $winDir = [IO.Path]::GetFullPath($env:windir).TrimEnd('\') } catch {}
+    $quarantine = Join-Path $TU_Root 'Quarantine'
+    $malware = @()
+    foreach ($x in $cand.Values) {
+        $reasons = @()
+        $busy = ($x.CpuAvg -gt 30 -or $x.GpuAvg -gt 30)
+        $susLoc = Test-TULpSuspiciousLocation $x.Path
+        $nameHit = ($x.Name -match $minerName) -or ($x.Path -and ([IO.Path]::GetFileName($x.Path) -match $minerName))
+        $cmdHit = ($x.Cmd -and $x.Cmd -match $minerCmd)
+        $masq = $false
+        if ($x.Path -and $winDir -and ($x.Name -match "^($sysNames)$") -and -not $x.Path.StartsWith($winDir + '\', [StringComparison]::OrdinalIgnoreCase)) { $masq = $true }
+        if ($nameHit) { $reasons += 'its name matches a known crypto-mining program' }
+        if ($cmdHit) { $reasons += 'its command line contains mining-pool settings' }
+        if ($masq) { $reasons += "it pretends to be the Windows program '$($x.Name)' but runs from $($x.Path)" }
+        if ($susLoc) { $reasons += "it runs from a folder real programs rarely use ($($x.Path))" }
+        if ($x.Path -and $x.Signed -eq $false) { $reasons += "it has no valid digital signature ($($x.SignerStatus))" }
+        $isMal = $false
+        $active = ($x.CpuAvg -gt 10 -or $x.GpuAvg -gt 10)
+        if (($nameHit -or $cmdHit) -and ($active -or $susLoc)) { $isMal = $true }
+        elseif ($masq -and $x.Signed -ne $true) { $isMal = $true }
+        elseif ($busy -and $susLoc -and $x.Signed -ne $true) { $isMal = $true }
+        if ($x.Name -match $neverKill -and -not $masq) { $isMal = $false }
+        if ($isMal) {
+            $malware += @{ P = $x; Reasons = $reasons; SusLoc = $susLoc }
+        } elseif ($busy -and $x.Path -and $x.Signed -eq $false) {
+            $problems.Add(("SUSPICIOUS (not touched): {0} has no valid signature and used the processor/graphics at rest. Path: {1}. Check it at virustotal.com if you do not recognise it." -f (& $fmtP $x), $x.Path))
+        }
+    }
+    foreach ($mw in $malware) {
+        $x = $mw.P
+        $ev = (& $fmtP $x) + '; ' + ($mw.Reasons -join '; ')
+        $hash = ''
+        try { if ($x.Path -and (Test-Path -LiteralPath $x.Path)) { $hash = (Get-FileHash -LiteralPath $x.Path -Algorithm SHA256 -ErrorAction Stop).Hash } } catch {}
+        Write-TU ("Possible crypto-miner / malware: {0}" -f $ev) 'Red'
+        try { [IO.File]::AppendAllText((Join-Path $TU_Root 'evidence-malware.txt'), (ConvertTo-TULpAscii ("{0}`r`nName: {1}`r`nPath: {2}`r`nSHA256: {3}`r`nCommand line: {4}`r`nCompany: {5}`r`nSignature: {6}`r`nPIDs: {7}`r`nEvidence: {8}`r`n`r`n" -f (Get-Date), $x.Name, $x.Path, $hash, $x.Cmd, $x.Company, $x.SignerStatus, ($x.Pids -join ' '), $ev)), [Text.Encoding]::ASCII) } catch {}
+        $acts = @()
+        # stop every process with that name/path
+        foreach ($id in $x.Pids) { try { Stop-Process -Id $id -Force -ErrorAction Stop; $acts += "stopped PID $id" } catch {} }
+        if ($x.Path) { try { Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $x.Path } | Stop-Process -Force -ErrorAction SilentlyContinue } catch {} }
+        # Defender scan of the file (or its folder unless that folder is a broad root)
+        if ($x.Path) {
+            $mp = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+            if (Test-Path -LiteralPath $mp) {
+                $target = $x.Path
+                try {
+                    $dir = Split-Path -Parent $x.Path
+                    $broad = ($dir -match '(?i)\\(appdata\\(local|roaming|locallow)|temp|programdata|users\\public|windows\\temp)$') -or ($dir -match '(?i)^[a-z]:\\[^\\]*$')
+                    if (-not $broad) { $target = $dir }
+                } catch {}
+                $rc = Invoke-Exe $mp ("-Scan -ScanType 3 -File `"$target`"") 10
+                $acts += "Microsoft Defender scanned '$target' (result code $rc; 2 = threat found and handled)"
+            }
+        }
+        # quarantine if still there, unsigned and in a malware-typical folder
+        if ($x.Path -and (Test-Path -LiteralPath $x.Path) -and $x.Signed -ne $true -and $mw.SusLoc) {
+            try {
+                New-Item -ItemType Directory -Path $quarantine -Force | Out-Null
+                Start-Sleep -Milliseconds 500
+                $dest = Join-Path $quarantine (([IO.Path]::GetFileName($x.Path)) + '.' + ($hash.Substring(0, [math]::Min(8, $hash.Length))) + '.quarantined')
+                Move-Item -LiteralPath $x.Path -Destination $dest -Force -ErrorAction Stop
+                [IO.File]::AppendAllText((Join-Path $quarantine 'quarantine-log.txt'), (ConvertTo-TULpAscii ("{0}  {1}  ->  {2}  SHA256 {3}`r`n" -f (Get-Date), $x.Path, $dest, $hash)), [Text.Encoding]::ASCII)
+                $acts += "moved the file to quarantine ($dest)"
+                Add-Undo "Suspected miner '$($x.Path)' was moved to '$dest'. If it was a real program, move it back and remove the .quarantined ending."
+            } catch { $acts += "could not move the file ($($_.Exception.Message))" }
+        } elseif ($x.Path -and -not (Test-Path -LiteralPath $x.Path)) { $acts += 'the file is gone (removed by Defender)' }
+        if ($x.Path -and $mw.SusLoc -and $x.Signed -ne $true) {
+            try { New-Item -ItemType Directory -Path $quarantine -Force | Out-Null } catch {}
+            $acts += @(Remove-TULpPersistence $x.Path $quarantine)
+        }
+        $msg = "Possible CRYPTO-MINER / MALWARE found: $ev. SHA256 $hash. Actions: " + ($acts -join '; ') + '. Run a full Microsoft Defender Offline scan and change your important passwords from another device if you did not install this.'
+        $problems.Add($msg)
+        foreach ($a in $acts) { $fixed.Add("$($x.Name): $a") }
+        Add-Finding $msg
+        if ($acts.Count -gt 0) { Add-Action ("Stopped and contained a suspected crypto-miner/malware: $($x.Name) ($($x.Path))") }
+        _lpbn 99 ("Hidden program eating the processor: $($x.Name) (likely a crypto-miner)") `
+            ("Measured at rest: $ev. A miner uses the processor or graphics chip flat out all the time, so games and web pages get only what is left - this matches 'it was fast, then suddenly slow'.") `
+            'The tool stopped it, had Microsoft Defender scan it and moved it to quarantine with its auto-start entries removed. Also run Windows Security > Virus & threat protection > Scan options > Microsoft Defender Offline scan, and uninstall any "free" program installed around when it got slow.' 'Free'
+    }
+    $TU_Info.ThreatsFound = [int]$TU_Info.ThreatsFound + $malware.Count
+
+    # ---- 2b. idle CPU / known heavy apps ----
+    $known = @(
+        @{ R = '^MsMpEng$|^NisSrv$|^MpDefenderCoreService$'; W = 'Microsoft Defender antivirus scanning'; D = 'This is a scan in progress; the tool limits Defender to 25% CPU later in the run.' },
+        @{ R = '^Search(Indexer|ProtocolHost|FilterHost)$'; W = 'Windows Search indexing files'; D = 'Normally settles after a few hours; if it never does, rebuild the index (Settings > Privacy & security > Searching Windows > Advanced indexing options > Advanced > Rebuild).' },
+        @{ R = '^(TiWorker|TrustedInstaller|wuauclt|MoUsoCoreWorker|UsoClient|WaaSMedicAgent|SIHClient|musnotification)$'; W = 'Windows Update installing'; D = 'The tool runs Windows Update to completion; afterwards this stops.' },
+        @{ R = '^OneDrive'; W = 'OneDrive syncing'; D = 'If it syncs constantly, pause syncing or exclude big folders (OneDrive settings > Account > Choose folders).' },
+        @{ R = '^msedgewebview2$'; W = 'Edge WebView (used by Widgets, Teams, launchers and others)'; D = 'Close Widgets/Teams/launchers from the tray; disable Widgets on the taskbar.' },
+        @{ R = '(?i)armoury|^asus|lightingservice|^ROGLiveService|icue|razer|steelseries|^MSI|dragon ?center|^Lenovo|^LSA|vantage|^HP[A-Z]|omen|^Dell|SupportAssist|Nahimic|^Killer|^RtkAudUService'; W = 'Laptop-maker / RGB utility'; D = 'These helpers often loop after an update. Update or uninstall the utility from the maker''s website (keep only the driver).' },
+        @{ R = '(?i)^mc|^mfe|mcafee|^Norton|^ns$|^NortonSecurity|^Avast|^AVG|^avp|^bdservicehost|^ekrn'; W = 'Third-party antivirus'; D = 'Running a second antivirus on top of Windows Defender slows everything. Uninstall it (Windows Defender is enough).' },
+        @{ R = '(?i)^EpicGames|^steamwebhelper$|^Steam$|^Battle\.net|^EADesktop|^Origin|^RiotClient|^vgc$|^Overwolf|^Discord$|^upc$|^GalaxyClient'; W = 'Game launcher running in the background'; D = 'Stop it starting with Windows (Task Manager > Startup apps) and close it from the tray when not gaming.' },
+        @{ R = '^System$'; W = 'Windows kernel / drivers'; D = 'High CPU in "System" at rest usually means a misbehaving driver - see the driver interrupt (DPC) measurement.' },
+        @{ R = '^Memory Compression$'; W = 'Windows compressing memory because RAM is full'; D = 'Close programs or add RAM.' },
+        @{ R = '^WmiPrvSE$'; W = 'WMI provider (partly this tool''s own measurements)'; D = 'If it stays high after the tool finishes, a program is polling the system constantly.' },
+        @{ R = '^CompatTelRunner$|^DiagTrack'; W = 'Windows telemetry compatibility scan'; D = 'The tool turns down telemetry later.' },
+        @{ R = '^svchost$'; W = 'Windows service host'; D = 'See the services listed.' }
+    )
+    $knownOf = { param($n) foreach ($k in $known) { if ($n -match $k.R) { return $k } }; return $null }
+    $heavy = @($all | Where-Object { $_.CpuAvg -ge 10 -or $_.GpuAvg -ge 25 -or $_.DiskMBs -ge 5 } | Sort-Object CpuAvg -Descending)
+    foreach ($x in $heavy) {
+        if (@($malware | Where-Object { $_.P.Name -eq $x.Name }).Count -gt 0) { continue }
+        $k = & $knownOf $x.Name
+        $desc = & $fmtP $x
+        if ($x.Services) { $desc += " [services: $($x.Services)]" }
+        if ($k) { $problems.Add(("BUSY AT REST: {0} = {1}. {2}" -f $desc, $k.W, $k.D)) }
+        else {
+            $who = $x.Company; if (-not $who) { $who = 'unknown maker' }
+            $problems.Add(("BUSY AT REST: {0} - {1}, {2}. Path: {3}" -f $desc, $who, $(if ($x.Signed -eq $true) { 'signed' } elseif ($x.Signed -eq $false) { 'NOT signed' } else { 'signature unknown' }), $x.Path))
+        }
+    }
+    if ($M.IdleCpuPct -ne $null -and $M.IdleCpuPct -gt 25) {
+        $names = @($all | Sort-Object CpuAvg -Descending | Select-Object -First 3 | ForEach-Object { & $fmtP $_ }) -join '; '
+        _lpbn 90 ("The processor is busy even when nobody uses the laptop ($($M.IdleCpuPct)% at rest)") `
+            ("Measured over $duration seconds at rest: total CPU $($M.IdleCpuPct)%. Biggest users: $names. Whatever is running in the background is taking that share away from games and the browser.") `
+            'See "PROBLEMS FOUND" in the report for what each program is and what to do; the tool removes junk/startup programs later in the run.' 'Free'
+    }
+    $dk = @($all | Where-Object { $_.DiskMBs -ge 1 } | Sort-Object DiskMBs -Descending | Select-Object -First 3 | ForEach-Object { & $fmtP $_ }) -join '; '
+    if ($M.DiskBusyPct -ne $null -and $M.DiskBusyPct -gt 50) {
+        _lpbn 80 ("The drive is busy at rest ($($M.DiskBusyPct)% of the time)") `
+            ("Measured over $duration seconds at rest: the drive was busy $($M.DiskBusyPct)% of the time. Top users: $dk. Every click has to wait for the drive.") `
+            'See the report for what was using the drive; if it is Windows Update/Search/Defender it settles after the tool finishes.' 'Free'
+    }
+
+    # ---- 2c. DPC / interrupt time (misbehaving driver) ----
+    $dpcTot = 0.0; if ($M.DpcPct -ne $null) { $dpcTot += $M.DpcPct }; if ($M.InterruptPct -ne $null) { $dpcTot += $M.InterruptPct }
+    $M.DpcIntTotal = [math]::Round($dpcTot, 1)
+    if ($dpcTot -gt 5) {
+        $problems.Add(("DRIVER PROBLEM: the processor spent {0}% of its time in driver code at rest (DPC {1}%, interrupts {2}%; normal is under 1-2%). A driver (often Wi-Fi, audio, ACPI/battery, storage or graphics) is misbehaving." -f $M.DpcIntTotal, $M.DpcPct, $M.InterruptPct))
+        _lpbn 92 ("A misbehaving driver is stealing processor time ($($M.DpcIntTotal)% at rest)") `
+            ("Measured: $($M.DpcPct)% DPC + $($M.InterruptPct)% interrupt time at rest (healthy laptops: under 1-2%). This causes stutter in games, crackling audio and sluggish everything, and often appears after a driver update.") `
+            'Download LatencyMon (free, resplendence.com/latencymon), run it 5 minutes, and it names the driver (e.g. ndis.sys = network, ACPI.sys = battery/BIOS, nvlddmkm.sys = NVIDIA). Update or roll back that driver in Device Manager > Properties > Driver > Roll Back Driver; also install the latest chipset/Wi-Fi/audio drivers from the laptop maker.' 'Free'
+    }
+
+    # ---- 2d. graphics driver health ----
+    $gpuBroken = $false
+    try {
+        $vcs = @(Get-CimInstance Win32_VideoController -ErrorAction Stop)
+        $pnp = @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Display'" -ErrorAction SilentlyContinue)
+        $bad = @()
+        foreach ($v in $vcs) {
+            if ([string]$v.Name -match 'Basic Display|Basic Render' -or ($v.Status -and [string]$v.Status -ne 'OK') -or ([int]$v.ConfigManagerErrorCode -ne 0)) {
+                $bad += @{ Name = [string]$v.Name; Id = [string]$v.PNPDeviceID; Code = [int]$v.ConfigManagerErrorCode; Status = [string]$v.Status }
+            }
+        }
+        foreach ($p in $pnp) {
+            if ([int]$p.ConfigManagerErrorCode -ne 0 -and -not (@($bad | Where-Object { $_.Id -eq [string]$p.PNPDeviceID }).Count)) {
+                $bad += @{ Name = [string]$p.Name; Id = [string]$p.PNPDeviceID; Code = [int]$p.ConfigManagerErrorCode; Status = [string]$p.Status }
+            }
+        }
+        if ($bad.Count -gt 0) {
+            $gpuBroken = $true
+            $rc = -1; try { $rc = Invoke-Exe 'pnputil.exe' '/scan-devices' 3 } catch {}
+            $fixed.Add("Asked Windows to re-detect hardware and reinstall missing drivers (pnputil /scan-devices, code $rc).")
+            foreach ($b in $bad) {
+                $vendor = 'your laptop maker'; $link = 'the laptop maker''s support page (search the model number + "drivers")'
+                if ($b.Id -match 'VEN_8086') { $vendor = 'Intel'; $link = 'https://www.intel.com/content/www/us/en/support/detect.html' }
+                elseif ($b.Id -match 'VEN_10DE') { $vendor = 'NVIDIA'; $link = 'https://www.nvidia.com/Download/index.aspx' }
+                elseif ($b.Id -match 'VEN_1002|VEN_1022') { $vendor = 'AMD'; $link = 'https://www.amd.com/en/support/download/drivers.html' }
+                $codeTxt = "error code $($b.Code)"; if ($b.Code -eq 22) { $codeTxt = 'DISABLED (code 22)' } elseif ($b.Code -eq 43) { $codeTxt = 'stopped by Windows after it failed (code 43)' } elseif ($b.Code -eq 28) { $codeTxt = 'no driver installed (code 28)' }
+                $ev = "'$($b.Name)' ($($b.Id)) status $($b.Status), $codeTxt"
+                $problems.Add("GRAPHICS DRIVER BROKEN: $ev. Vendor: $vendor. Download: $link")
+                Add-Finding ("The graphics chip is not working properly: $ev. Without a working graphics driver NOTHING is hardware-accelerated - games, videos and web pages all run on the processor. Install the $vendor graphics driver from $link (or the laptop maker's support page), then restart.")
+                _lpbn 97 ("The graphics driver is broken ($vendor)") `
+                    ("Measured: $ev. Windows is drawing everything with the processor, which makes games AND web browsing slow - and it typically starts after a failed Windows/driver update, which matches the sudden slowdown.") `
+                    ("Install the latest $vendor graphics driver: $link (or from the laptop maker's support page). If the device shows code 22, enable it in Device Manager > Display adapters.") 'Free'
+            }
+        }
+    } catch {}
+
+    # ---- 2e. power caps ----
+    try {
+        $pt = Get-TULpPowerSetting 'SUB_PROCESSOR' 'PROCTHROTTLEMAX'
+        if ($pt) {
+            $M.ProcMaxAC = $pt.AC; $M.ProcMaxDC = $pt.DC
+            if ($pt.AC -lt 100) {
+                $old = $pt.AC
+                & powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX 100 2>&1 | Out-Null
+                & powercfg.exe /setactive SCHEME_CURRENT 2>&1 | Out-Null
+                $chk = Get-TULpPowerSetting 'SUB_PROCESSOR' 'PROCTHROTTLEMAX'
+                $okTxt = 'set to 100%'; if (-not $chk -or $chk.AC -ne 100) { $okTxt = 'could not be changed' }
+                $problems.Add("POWER CAP: the power plan limited the processor to $old% of its speed when plugged in ($okTxt).")
+                if ($okTxt -eq 'set to 100%') {
+                    $fixed.Add("Power plan processor limit (plugged in) raised from $old% to 100%.")
+                    Add-Action "Removed the power-plan cap that held the processor at $old% speed when plugged in."
+                    Add-Undo "To restore the processor cap: powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX $old ; powercfg /setactive SCHEME_CURRENT"
+                }
+                _lpbn 95 ("The power plan was capping the processor at $old% speed") `
+                    ("Measured: 'Maximum processor state' (plugged in) = $old% in the active power plan. Some apps/'battery savers' set this and it silently slows everything.") `
+                    ("Fixed automatically (now 100%). If it comes back, uninstall the battery/power utility that changes it.") 'Free'
+            }
+            if ($pt.DC -lt 100) { $problems.Add("On battery the power plan limits the processor to $($pt.DC)% (left as is; plug in for games).") }
+        }
+        $es = Get-TULpPowerSetting 'SUB_ENERGYSAVER' 'ESBATTTHRESHOLD'
+        if ($es -and $es.DC -ge 100) { $problems.Add("Battery saver is set to switch on at $($es.DC)% battery, i.e. ALWAYS on battery. Settings > System > Power & battery > Battery saver - set it to 20%.") }
+        $schemeOut = [string](& powercfg.exe /getactivescheme 2>$null)
+        if ($schemeOut -match 'a1841308-3541-4fab-bc81-f71556f20b4a') { $problems.Add('The active power plan is "Power saver" (the tool switches to a faster plan later).') }
+        $ptk = 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling'
+        if (Test-Path $ptk) {
+            $v = (Get-ItemProperty $ptk -ErrorAction SilentlyContinue).PowerThrottlingOff
+            if ($v -ne $null) { $M.PowerThrottlingOff = $v }
+        }
+    } catch {}
+
+    # ---- 2f. memory pressure / leaks ----
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        $ramBytes = [double]$os.TotalVisibleMemorySize * 1KB
+        $mem = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop
+        if ($ramBytes -gt 0) {
+            $M.CommitPctOfRam = [math]::Round(100.0 * [double]$mem.CommittedBytes / $ramBytes, 0)
+            if ($M.CommitPctOfRam -gt 90) {
+                $big = @($all | Sort-Object MemMB -Descending | Select-Object -First 3 | ForEach-Object { "$($_.Name) $($_.MemMB) MB" }) -join ', '
+                $problems.Add("MEMORY FULL: programs have reserved $($M.CommitPctOfRam)% of the RAM at rest. Biggest: $big.")
+                _lpbn 85 ("Memory is full at rest ($($M.CommitPctOfRam)% of RAM committed)") ("Measured at rest. Biggest users: $big. Windows has to swap to the drive, which makes everything stutter.") 'Close or uninstall the biggest users; add RAM if it is 8 GB or less.' 'Free (RAM upgrade ~25-60 USD)'
+            }
+        }
+    } catch {}
+    foreach ($x in @($all | Where-Object { $_.MemMB -gt 1536 -and $_.Name -notmatch '^(chrome|msedge|firefox|brave|opera|Memory Compression|System|vmmem.*|MsMpEng)$' })) {
+        $problems.Add(("MEMORY HOG: a single program '{0}' holds {1} MB of private memory at rest (possible memory leak). Path: {2}" -f $x.Name, $x.MemMB, $x.Path))
+        _lpbn 70 ("$($x.Name) is holding $($x.MemMB) MB of memory at rest") ("Measured over $duration s at rest. A program this big while idle usually leaks memory, which pushes everything else out to the slow drive.") "Restart or update $($x.Name); uninstall it if you do not need it." 'Free'
+    }
+
+    # ---- 2g. browsers ----
+    $hwFixed = @()
+    foreach ($b in @(@{ N = 'Chrome'; Proc = 'chrome'; LS = (Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data\Local State'); Pol = 'HKLM:\SOFTWARE\Policies\Google\Chrome'; RegPol = 'HKLM\SOFTWARE\Policies\Google\Chrome' },
+                     @{ N = 'Edge'; Proc = 'msedge'; LS = (Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\User Data\Local State'); Pol = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; RegPol = 'HKLM\SOFTWARE\Policies\Microsoft\Edge' })) {
+        try {
+            $bp = @($all | Where-Object { $_.Name -eq $b.Proc })
+            if ($bp.Count -gt 0) {
+                $cnt = 0; try { $cnt = @(Get-Process -Name $b.Proc -ErrorAction SilentlyContinue).Count } catch {}
+                $M[$b.N + 'Procs'] = $cnt; $M[$b.N + 'MemMB'] = $bp[0].MemMB
+                if ($bp[0].MemMB -gt 1500 -or $cnt -gt 30) { $problems.Add(("{0}: {1} processes holding {2} MB RAM at rest - too many tabs/extensions. Remove extensions you do not use (especially 'coupon', 'PDF', 'search' ones)." -f $b.N, $cnt, $bp[0].MemMB)) }
+            }
+            $disabled = $false; $why = ''
+            if (Test-Path -LiteralPath $b.LS) {
+                $js = [IO.File]::ReadAllText($b.LS)
+if ($js -match '"hardware_acceleration_mode_previous"\s*:\s*false') { $disabled = $true; $why = 'Local State hardware_acceleration_mode_previous=false' }
+            }
+            $polV = $null; try { $polV = (Get-ItemProperty -Path $b.Pol -ErrorAction Stop).HardwareAccelerationModeEnabled } catch {}
+            if ($polV -ne $null -and [int]$polV -eq 0) { $disabled = $true; $why = "policy HardwareAccelerationModeEnabled=0" }
+            if ($disabled) {
+                if (-not $gpuBroken) {
+                    Backup-RegKey $b.RegPol
+                    Set-Reg $b.Pol 'HardwareAccelerationModeEnabled' 1
+                    $hwFixed += $b.N
+                    $fixed.Add("$($b.N): turned hardware acceleration back on (was off: $why).")
+                    Add-Action "Turned $($b.N) hardware acceleration back on (it was off, so video and web pages were drawn by the processor)."
+                    Add-Undo "$($b.N) hardware acceleration is forced on by policy (the browser may say 'managed by your organization'). To undo: delete value HardwareAccelerationModeEnabled under $($b.RegPol)."
+                    $problems.Add("$($b.N) HARDWARE ACCELERATION WAS OFF ($why) - fixed.")
+                } else {
+                    $problems.Add("$($b.N) hardware acceleration is off ($why); left alone because the graphics driver is broken - fix the driver first, then turn it on in $($b.N) Settings > System.")
+                }
+            }
+        } catch {}
+    }
+    if ($hwFixed.Count -gt 0) {
+        _lpbn 75 ("Browser hardware acceleration was switched off ($($hwFixed -join ', '))") 'With it off, every web page and video is drawn by the processor instead of the graphics chip, which makes browsing slow and choppy.' 'Fixed automatically (turned back on by policy).' 'Free'
+    }
+
+    # ---- 4. text block ----
+    try {
+        $L = New-Object System.Collections.Generic.List[string]
+        $L.Add(("WHAT IS USING THE LAPTOP RIGHT NOW (measured over {0} s at idle)" -f $duration))
+        $L.Add('================================================================')
+        $L.Add(("  Total CPU at rest: {0}%   Drive busy: {1}%   Driver time (DPC+interrupts): {2}%   {3} samples, {4} threads" -f $M.IdleCpuPct, $M.DiskBusyPct, $M.DpcIntTotal, $samples, $logical))
+        $L.Add('')
+        $L.Add(("  {0,-26} {1,7} {2,7} {3,6} {4,8} {5,8}  {6}" -f 'Program', 'CPU avg', 'CPU max', 'GPU', 'Disk MB/s', 'RAM MB', 'Signed / maker'))
+        $L.Add(("  {0,-26} {1,7} {2,7} {3,6} {4,8} {5,8}  {6}" -f '-------', '-------', '-------', '---', '--------', '------', '--------------'))
+        foreach ($x in $top) {
+            $sg = '?'; if ($x.Signed -eq $true) { $sg = 'yes' } elseif ($x.Signed -eq $false) { $sg = 'NO' }
+            $nm = $x.Name; if ($nm.Length -gt 26) { $nm = $nm.Substring(0, 26) }
+            $L.Add(("  {0,-26} {1,6}% {2,6}% {3,5}% {4,8} {5,8}  {6} / {7}" -f $nm, $x.CpuAvg, $x.CpuMax, $x.GpuAvg, $x.DiskMBs, $x.MemMB, $sg, $x.Company))
+        }
+        $L.Add('  (CPU % is of the whole processor. Full list: ' + (Join-Path $TU_Root 'evidence-processes.csv') + ')')
+        $L.Add('')
+        $L.Add('PROBLEMS FOUND')
+        $L.Add('--------------')
+        if ($problems.Count -eq 0) { $L.Add('  Nothing abnormal running at rest: no miner, no runaway program, drivers and power settings OK.') }
+        foreach ($p in $problems) { $L.Add('  - ' + $p) }
+        $L.Add('')
+        $L.Add('FIXED AUTOMATICALLY')
+        $L.Add('-------------------')
+        if ($fixed.Count -eq 0) { $L.Add('  Nothing needed fixing here.') }
+        foreach ($f in $fixed) { $L.Add('  - ' + $f) }
+        $L.Add('')
+        $TU_Info.LiveProfileText = ConvertTo-TULpAscii ($L -join "`r`n")
+    } catch { $TU_Info.LiveProfileText = "WHAT IS USING THE LAPTOP RIGHT NOW`r`n  (could not format: $($_.Exception.Message))`r`n" }
+
+    # ---- prepend proven bottlenecks ----
+    try {
+        if ($newBn.Count -gt 0) {
+            $mine = @($newBn | Sort-Object { $_.Score } -Descending | ForEach-Object {
+                @{ Title = (ConvertTo-TULpAscii $_.Title); Explain = (ConvertTo-TULpAscii $_.Explain); Fix = (ConvertTo-TULpAscii $_.Fix); Cost = (ConvertTo-TULpAscii $_.Cost) } })
+            $old = @($TU_Info.Bottlenecks | Where-Object { $_ -and $_.Title -ne 'No hardware bottleneck found' })
+            $TU_Info.Bottlenecks = @($mine + $old)
+            $h = 'Main reason this laptop is slow: ' + $mine[0].Title
+            if ($TU_Info.Bottlenecks.Count -gt 1) { $h += (" (plus {0} other problem{1} below)" -f ($TU_Info.Bottlenecks.Count - 1), $(if ($TU_Info.Bottlenecks.Count -gt 2) { 's' } else { '' })) }
+            $TU_Info.VerdictHeadline = $h + '.'
+            Write-TU ("VERDICT (live): " + $TU_Info.VerdictHeadline) 'Cyan'
+        }
+    } catch {}
+    foreach ($p in $problems) { Write-TU $p 'White' }
+}
+
+function Get-LiveProfileReportText {
+    try { if ($TU_Info.LiveProfileText) { return [string]$TU_Info.LiveProfileText } } catch {}
+    return ''
 }
 # ============================================================================
 #  Module 20 - Windows repair (DISM / SFC / disk scan) and security cleanup
@@ -2760,9 +4928,30 @@ $Host.UI.RawUI.WindowTitle = 'Laptop TuneUp - working, please do not close'
 Set-KeepAwake $true
 $runTimer = [Diagnostics.Stopwatch]::StartNew()
 
+# Plain-language verdict for the window's final screen: line 1 = headline, then one cause per line.
+function Save-TUVerdict {
+    $lines = New-Object System.Collections.Generic.List[string]
+    $b = @($TU_Info.Bottlenecks | Where-Object { $_ })
+    if ($b.Count -gt 0) {
+        $lines.Add([string]$b[0].Title)
+        foreach ($x in ($b | Select-Object -First 4)) {
+            $l = [string]$x.Title
+            if ($x.Fix)  { $l += ' - ' + [string]$x.Fix }
+            if ($x.Cost) { $l += ' (' + [string]$x.Cost + ')' }
+            $lines.Add($l)
+        }
+    } else { $lines.Add('No single main cause was found. The full clean-up and repair is the right fix.') }
+    try { [IO.File]::WriteAllLines((Join-Path $TU_Root 'verdict.txt'), $lines.ToArray()) } catch {}
+    Write-TU ("Main cause: " + $lines[0]) 'Cyan'
+}
+
 $steps = @(
     @('Checking the laptop',                         { Invoke-Diagnostics }),
     @('Making a restore point (safety backup)',      { Invoke-RestorePoint }),
+    @('Measuring what is slowing it down',           { Invoke-BottleneckTest }),
+    @('Watching what is using the laptop',           { Invoke-LiveProfiler }),
+    @('Finding what changed when it got slow',       { Invoke-RootCauseTimeline }),
+    @('Writing down the main cause',                 { Save-TUVerdict }),
     @('Repairing Windows system files',              { Invoke-WindowsRepair }),
     @('Scanning for viruses and adware',             { Invoke-SecurityCleanup }),
     @('Preparing Windows Update',                    { Invoke-PreUpdateClean }),
@@ -2781,6 +4970,10 @@ $steps = @(
     @('Optimizing the drive',                        { Invoke-DriveOptimize }),
     @('Writing the report',                          { Write-FinalReport })
 )
+if ($QuickFix) {
+    $quick = 'Invoke-Diagnostics','Invoke-RestorePoint','Invoke-BottleneckTest','Invoke-LiveProfiler','Invoke-RootCauseTimeline','Save-TUVerdict','Write-FinalReport'
+    $steps = @($steps | Where-Object { $quick -contains (($_[1].ToString().Trim() -split '\s')[0]) })
+}
 $total = $steps.Count
 for ($i = 0; $i -lt $total; $i++) {
     $name = $steps[$i][0]
@@ -2796,7 +4989,7 @@ if ($TU_Errors.Count -gt 0) { Write-TU ("{0} step(s) had problems; see the repor
 try { Stop-Transcript | Out-Null } catch {}
 Set-TUStatus ("DONE|{0}|{1}" -f $total, $TU_Report)
 
-if (-not $NoReboot -and -not $CI) {
+if (-not $NoReboot -and -not $CI -and -not $QuickFix) {
     & shutdown.exe /r /t 300 /c "Laptop TuneUp is finished. The laptop will restart in 5 minutes to finish the repairs. Save anything you have open." | Out-Null
 }
 exit 0

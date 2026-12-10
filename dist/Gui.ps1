@@ -1,7 +1,8 @@
 # ============================================================================
 #  Laptop TuneUp - simple window for non-technical users
 # ============================================================================
-param([switch]$AutoStart, [switch]$NoReboot, [switch]$CI)
+param([switch]$AutoStart, [switch]$NoReboot, [switch]$CI, [switch]$QuickFix)
+$script:quick = [bool]$QuickFix
 $ErrorActionPreference = 'Continue'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 try { Add-Type -Namespace TU -Name Dpi -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'; [void][TU.Dpi]::SetProcessDPIAware() } catch {}
@@ -169,7 +170,8 @@ $form.Controls.Add($secondBtn)
 $thirdBtn = New-Object Windows.Forms.Button
 $thirdBtn.Font = $fontBody
 $thirdBtn.SetBounds(470, 578, 140, 60)
-$thirdBtn.Visible = $false
+$thirdBtn.Visible = $true
+$thirdBtn.Text = 'Quick check (10 min)'
 $form.Controls.Add($thirdBtn)
 
 function Test-OnBattery {
@@ -192,10 +194,29 @@ function Show-Done([string]$Report) {
     $progress.Value = 100
     $title.Text = 'All done!'
     $mins = [math]::Round(((Get-Date) - $script:started).TotalMinutes)
+    $verdict = ''
+    try {
+        $vf = Join-Path $Root 'verdict.txt'
+        if (Test-Path $vf) {
+            $vl = @(Get-Content $vf -ErrorAction Stop | Where-Object { $_ })
+            if ($vl.Count -gt 1) { $verdict = "WHY IT WAS SLOW:`r`n" + (($vl | Select-Object -Skip 1 | Select-Object -First 3 | ForEach-Object { '- ' + $_ }) -join "`r`n") + "`r`n`r`n" }
+            elseif ($vl.Count -eq 1) { $verdict = "WHY IT WAS SLOW:`r`n- " + $vl[0] + "`r`n`r`n" }
+        }
+    } catch {}
+    if ($script:quick) {
+        $title.Text = 'Check finished'
+        $body.Text = $verdict + "Finished in $mins minutes. Anything that could be fixed safely was fixed. Click 'Open report' to see all the evidence."
+        $warn.Text = ''
+        $startBtn.Text = 'Close'; $startBtn.Enabled = $true
+        $secondBtn.Text = 'Open report'; $secondBtn.Enabled = $true
+        $thirdBtn.Visible = $false
+        if ($AutoStart) { $form.Close() }
+        return
+    }
     if ($NoReboot -or $CI) {
-        $body.Text = "Finished in $mins minutes.`r`n`r`nPlease restart the laptop to finish the repairs. Click 'Open report' to see what was found and fixed."
+        $body.Text = $verdict + "Finished in $mins minutes.`r`n`r`nPlease restart the laptop to finish the repairs. Click 'Open report' to see what was found and fixed."
     } else {
-        $body.Text = "Finished in $mins minutes.`r`n`r`nThe laptop will RESTART BY ITSELF IN 5 MINUTES to finish the repairs. Save anything you have open.`r`n`r`n" +
+        $body.Text = $verdict + "Finished in $mins minutes.`r`n`r`nThe laptop will RESTART BY ITSELF IN 5 MINUTES to finish the repairs. Save anything you have open.`r`n`r`n" +
                      "After the restart, the report opens automatically. It explains what was found and fixed."
     }
     $warn.Text = ''
@@ -256,6 +277,7 @@ function Start-TuneUp {
     $warn.Text = ''
     $script:skipKeys = @($script:checks.Keys | Where-Object { -not $script:checks[$_].Checked })
     $review.Visible = $false
+    $thirdBtn.Visible = $false
     $body.SetBounds(30, 70, 580, 440)
     $progress.Visible = $true
     $progress.Value = 1
@@ -266,6 +288,7 @@ function Start-TuneUp {
     $args2 = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"{0}"' -f $Worker))
     if ($NoReboot) { $args2 += '-NoReboot' }
     if ($CI) { $args2 += '-CI' }
+    if ($script:quick) { $args2 += '-QuickFix' }
     if ($script:skipKeys.Count -gt 0) { $args2 += '-Skip'; $args2 += ($script:skipKeys -join ',') }
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     try {
@@ -288,7 +311,7 @@ function Open-Log {
 $startBtn.Add_Click({
     switch ($script:state) {
         'welcome' { Start-TuneUp }
-        'done'    { if ($NoReboot -or $CI) { $form.Close() } else { & shutdown.exe /a 2>$null; & shutdown.exe /r /t 5 | Out-Null; $form.Close() } }
+        'done'    { if ($NoReboot -or $CI -or $script:quick) { $form.Close() } else { & shutdown.exe /a 2>$null; & shutdown.exe /r /t 5 | Out-Null; $form.Close() } }
         'failed'  { $form.Close() }
     }
 })
@@ -299,6 +322,7 @@ $secondBtn.Add_Click({
     }
 })
 $thirdBtn.Add_Click({
+    if ($script:state -eq 'welcome') { $script:quick = $true; Start-TuneUp; return }
     & shutdown.exe /a 2>$null
     $body.Text = "OK, the automatic restart was cancelled.`r`n`r`nPlease restart the laptop yourself soon (Start > Power > Restart) to finish the repairs."
     $thirdBtn.Visible = $false

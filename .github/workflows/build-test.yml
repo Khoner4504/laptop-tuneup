@@ -52,6 +52,22 @@ jobs:
           $r = @('dist\TuneUp.ps1','dist\Gui.ps1') | ForEach-Object { Invoke-ScriptAnalyzer -Path $_ -Severity Error }
           $r | Format-Table -AutoSize | Out-String -Width 300 | Write-Host
           if ($r) { exit 1 }
+      - name: Quick check mode (root-cause investigation only)
+        shell: powershell
+        run: |
+          $p = Start-Process -FilePath dist\LaptopTuneUp.exe -ArgumentList '-AutoStart','-NoReboot','-CI','-QuickFix' -PassThru
+          if (-not $p.WaitForExit(30 * 60 * 1000)) { Write-Host 'TIMEOUT'; $p.Kill(); exit 1 }
+          Write-Host "Exit code: $($p.ExitCode)"
+          $root = Join-Path $env:ProgramData 'LaptopTuneUp'
+          Write-Host '===== status ====='; Get-Content (Join-Path $root 'status.txt')
+          Write-Host '===== verdict ====='; Get-Content (Join-Path $root 'verdict.txt') -ErrorAction SilentlyContinue
+          Write-Host '===== report ====='; Get-Content (Join-Path $root 'Laptop TuneUp Report.txt') -ErrorAction SilentlyContinue
+          Write-Host '===== problems ====='
+          Select-String -Path (Join-Path $root 'log.txt') -Pattern "Problem during|Could not|ParserError|CommandNotFoundException|is not recognized|Cannot bind|MethodInvocationException|ParameterBindingException|PropertyNotFoundException|RuntimeException|Cannot convert" | ForEach-Object { Write-Host $_.Line }
+          $status = Get-Content (Join-Path $root 'status.txt') -Raw
+          if (-not $status.StartsWith('DONE')) { Write-Host 'Quick run did not finish'; exit 1 }
+          Copy-Item (Join-Path $root 'log.txt') (Join-Path $root 'log-quick.txt') -Force
+          Remove-Item (Join-Path $root 'log.txt') -Force
       - name: Full run of the .exe (CI mode - short timeouts, no reboot)
         shell: powershell
         run: |

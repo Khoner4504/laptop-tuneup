@@ -1,7 +1,7 @@
 # ============================================================================
 #  Laptop TuneUp - core helpers (loaded first; modules are appended after this)
 # ============================================================================
-param([switch]$NoReboot, [switch]$CI, [string]$Skip = '')
+param([switch]$NoReboot, [switch]$CI, [string]$Skip = '', [switch]$QuickFix)
 $ErrorActionPreference = 'Continue'
 $ProgressPreference    = 'SilentlyContinue'
 
